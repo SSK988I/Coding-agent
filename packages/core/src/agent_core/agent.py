@@ -273,6 +273,7 @@ class Agent:
         self._state.pending_tool_calls = set()
         self._state.error_message = None
         self.last_run_status = None
+        self._active_assistant_entry_id: str | None = None
 
     def load_messages(self, messages: list) -> None:
         """Replace the transcript with the given messages (for session resume).
@@ -288,6 +289,7 @@ class Agent:
         """Attach a SessionManager so subsequent messages are persisted."""
         self.session_manager = session_manager
         self.edit_recovery = EditRecovery(session_manager) if isinstance(session_manager, SessionManager) else None
+        self._active_assistant_entry_id = None
 
     def detach_session(self) -> None:
         """Detach the current SessionManager (does not touch the file)."""
@@ -323,7 +325,9 @@ class Agent:
         except Exception as exc:
             return AgentToolResult(content=[TextContent(text=f"无法保存原编辑调用，文件尚未修改：{exc}")],
                                    status="failed", details={"code": "EDIT_PREPARE_FAILED"})
-        return await self.edit_recovery.execute(tool, sources[0].id, call.id, args, guard=check_authority)
+        return await self.edit_recovery.execute(
+            tool, sources[0].id, call.id, args, guard=check_authority, signal=signal,
+        )
 
     # ── internals ──────────────────────────────────────────────────────
 
@@ -460,6 +464,7 @@ class Agent:
         self._state.is_streaming = False
         self._state.streaming_message = None
         self._state.pending_tool_calls = set()
+        self._active_assistant_entry_id = None
         if self._active_run is not None:
             self._active_run.done.set()
         self._active_run = None
@@ -470,14 +475,18 @@ class Agent:
         processEvents.
         """
         etype = event.get("type")
-        if etype == "message_start":
+        if etype == "turn_start":
+            self._active_assistant_entry_id = None
+        elif etype == "message_start":
             self._state.streaming_message = event["message"]
         elif etype == "message_update":
             self._state.streaming_message = event["message"]
         elif etype == "message_end":
             self._state.streaming_message = None
             message = event["message"]
-            if getattr(message, "role", None) == "assistant":
+            is_assistant = getattr(message, "role", None) == "assistant"
+            if is_assistant:
+                self._active_assistant_entry_id = None
                 if getattr(message, "stop_reason", None) == "error":
                     self.last_run_status = "failed"
                 elif getattr(message, "stop_reason", None) == "aborted":
@@ -487,15 +496,21 @@ class Agent:
             if self.session_manager is not None:
                 msg = event["message"]
                 try:
-                    self.session_manager.append_message(msg)
+                    entry = self.session_manager.append_message(msg)
+                    if is_assistant and entry is not None and isinstance(getattr(entry, "id", None), str):
+                        self._active_assistant_entry_id = entry.id
                 except Exception:
                     # Persistence must never break the conversation loop.
                     pass
-        elif etype == "tool_execution_start":
-            self._state.pending_tool_calls.add(event["tool_call_id"])
-        elif etype == "tool_execution_end":
-            self._state.pending_tool_calls.discard(event["tool_call_id"])
+        elif etype in ("tool_execution_start", "tool_execution_running", "tool_execution_update", "tool_execution_end"):
+            if etype == "tool_execution_start":
+                self._state.pending_tool_calls.add(event["tool_call_id"])
+            elif etype == "tool_execution_end":
+                self._state.pending_tool_calls.discard(event["tool_call_id"])
+            if self._active_assistant_entry_id and "assistant_entry_id" not in event:
+                event = {**event, "assistant_entry_id": self._active_assistant_entry_id}
         elif etype == "turn_end":
+            self._active_assistant_entry_id = None
             msg = event["message"]
             if hasattr(msg, "role") and msg.role == "assistant" and msg.error_message:
                 self._state.error_message = msg.error_message
@@ -518,6 +533,7 @@ class Agent:
                         pass
         elif etype == "agent_end":
             self._state.streaming_message = None
+            self._active_assistant_entry_id = None
             if self._active_run is not None:
                 self._active_run.accepting_messages = False
 

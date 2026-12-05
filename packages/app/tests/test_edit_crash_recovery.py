@@ -489,5 +489,137 @@ def test_two_processes_retry_original_edit_only_once(workspace: Path) -> None:
         reports.close()
 
 
+def test_abort_during_auto_recovery_wait_skips_model_and_marks_cancelled(workspace: Path) -> None:
+    session_path = run_until_crash(workspace, "before-replace")
+    target = workspace / "example.py"
+    assert target.read_bytes() == ORIGINAL
+
+    async def scenario():
+        manager = SessionManager.open(session_path, sessions_dir=workspace.parent / "sessions")
+        entered_gate = asyncio.Event()
+
+        def gate(context, _signal):
+            if context.tool_call.id == CALL_ID:
+                entered_gate.set()
+
+        session = open_runtime(workspace, manager, before_tool_call=gate)
+        model_calls = 0
+
+        def provider(*_args):
+            nonlocal model_calls
+            model_calls += 1
+            return reply(AssistantMessage(content=[TextContent(text="Should never run")]))
+
+        session.agent.stream_fn = provider
+        try:
+            async with file_mutation_lock(str(target)):
+                prompt_task = asyncio.create_task(session.prompt("Continue after crash"))
+                await asyncio.wait_for(entered_gate.wait(), 2)
+                await asyncio.sleep(0.05)
+                assert not prompt_task.done()
+                await session.abort()
+                # Recovery lock wait must wake up promptly on abort, even before lock release.
+                await asyncio.wait_for(prompt_task, 2)
+            assert model_calls == 0
+            assert session.agent.last_run_status == "cancelled"
+            assert target.read_bytes() == ORIGINAL
+        finally:
+            await session.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_checking_second_edit_preserves_first_edit_retryable_state(workspace: Path) -> None:
+    first = workspace / "a.py"
+    second = workspace / "b.py"
+    first.write_bytes(ORIGINAL)
+    second.write_bytes(ORIGINAL)
+    call_a = AssistantMessage(content=[ToolCall(
+        id="call-a", name="edit",
+        arguments={"path": first.name, "edits": [{"oldText": "a = 1", "newText": "a = 10"}]},
+    )], stop_reason="tool_use")
+    call_b = AssistantMessage(content=[ToolCall(
+        id="call-b", name="edit",
+        arguments={"path": second.name, "edits": [{"oldText": "a = 1", "newText": "a = 10"}]},
+    )], stop_reason="tool_use")
+
+    async def scenario():
+        manager = SessionManager.create(cwd=str(workspace), sessions_dir=workspace.parent / "sessions")
+        session = open_runtime(workspace, manager)
+        responses = iter([
+            call_a,
+            AssistantMessage(content=[TextContent(text="First interrupted")]),
+            call_b,
+            AssistantMessage(content=[TextContent(text="Second interrupted")]),
+        ])
+        session.agent.stream_fn = lambda *_: reply(next(responses))
+        real_replace = os.replace
+
+        def fail_target_replace(src, dst):
+            if Path(dst).resolve() in {first.resolve(), second.resolve()}:
+                raise OSError("injected commit failure")
+            real_replace(src, dst)
+
+        try:
+            with patch("os.replace", fail_target_replace):
+                await session.prompt("Edit a.py")
+                await session.prompt("Edit b.py")
+        finally:
+            await session.aclose()
+
+        assert manager.path is not None
+        reopened_manager = SessionManager.open(manager.path, sessions_dir=workspace.parent / "sessions")
+        branch = reopened_manager.get_branch()
+        entry_a = next(e.id for e in branch if getattr(e, "message", None) == call_a)
+        entry_b = next(e.id for e in branch if getattr(e, "message", None) == call_b)
+        reopened = open_runtime(workspace, reopened_manager)
+        updates: list[list[ToolResultMessage]] = []
+        reopened.on_event(
+            lambda event: updates.append(event["results"]) if event["type"] == "edit_recovery_updated" else None,
+        )
+
+        def projected_by_key() -> dict[tuple[str, str], ToolResultMessage]:
+            return {
+                (m.details["assistantEntryId"], m.tool_call_id): m
+                for m in reopened.state.messages
+                if isinstance(m, ToolResultMessage) and isinstance(m.details, dict) and "assistantEntryId" in m.details
+            }
+
+        try:
+            initial = projected_by_key()
+            assert not initial[(entry_a, "call-a")].details.get("retryable")
+            assert not initial[(entry_b, "call-b")].details.get("retryable")
+
+            await reopened.refresh_edit_recovery(entry_a, "call-a")
+            after_a = projected_by_key()
+            assert after_a[(entry_a, "call-a")].details.get("retryable") is True
+            assert not after_a[(entry_b, "call-b")].details.get("retryable")
+
+            updates.clear()
+            await reopened.refresh_edit_recovery(entry_b, "call-b")
+            after_b = projected_by_key()
+            assert after_b[(entry_a, "call-a")].details.get("retryable") is True
+            assert after_b[(entry_b, "call-b")].details.get("retryable") is True
+            assert len(updates) == 1
+            assert [(r.details["assistantEntryId"], r.tool_call_id) for r in updates[0]] == [(entry_b, "call-b")]
+
+            # Retrying B must also preserve A's retryable state.
+            res_b = await reopened.retry_edit(entry_b, "call-b")
+            assert res_b.status == "completed"
+            assert second.read_bytes() == EDITED
+            assert first.read_bytes() == ORIGINAL
+            after_retry_b = projected_by_key()
+            assert after_retry_b[(entry_a, "call-a")].details.get("retryable") is True
+            assert after_retry_b[(entry_b, "call-b")].status == "completed"
+
+            res_a = await reopened.retry_edit(entry_a, "call-a")
+            assert res_a.status == "completed"
+            assert first.read_bytes() == EDITED
+        finally:
+            await reopened.aclose()
+
+    asyncio.run(scenario())
+
+
 if __name__ == "__main__":
     asyncio.run(crash_during_edit(Path(sys.argv[1]), sys.argv[2], sys.argv[3]))

@@ -110,3 +110,59 @@ def test_mutation_lock_key_falls_back_for_missing_file(tmp_path: Path):
             pass
     _run(go())  # no exception
     assert os.path.isabs(os.path.abspath(str(missing)))
+
+
+def test_write_preserves_original_directory_and_filename_casing(tmp_path: Path, monkeypatch):
+    """Directory enumeration must keep the requested mixed case even when normcase folds case."""
+    from agent_core.tools.edit import EditTool
+
+    # Run once with native normcase, and again simulating Windows case-folding normcase.
+    for subdir, fold_case in [("NativeCase", False), ("SimulatedWindows", True)]:
+        root = tmp_path / subdir
+        root.mkdir()
+        with monkeypatch.context() as patcher:
+            if fold_case:
+                patcher.setattr(os.path, "normcase", str.lower)
+            tool = WriteTool(cwd=str(root))
+            result = _run(tool.execute("w1", {
+                "path": "NewFolder/MyComponent.tsx",
+                "content": "export const value = 1;\n",
+            }))
+            assert "NewFolder/MyComponent.tsx" in result.content[0].text
+            assert os.listdir(root) == ["NewFolder"]
+            assert os.listdir(root / "NewFolder") == ["MyComponent.tsx"]
+            assert (root / "NewFolder" / "MyComponent.tsx").read_text(encoding="utf-8") == "export const value = 1;\n"
+
+            edit_tool = EditTool(cwd=str(root))
+            _run(edit_tool.execute("e1", {
+                "path": "NewFolder/MyComponent.tsx",
+                "edits": [{"oldText": "value = 1", "newText": "value = 2"}],
+            }))
+            assert os.listdir(root) == ["NewFolder"]
+            assert os.listdir(root / "NewFolder") == ["MyComponent.tsx"]
+            assert (root / "NewFolder" / "MyComponent.tsx").read_text(encoding="utf-8") == "export const value = 2;\n"
+
+
+def test_write_rechecks_cancellation_after_acquiring_lock(tmp_path: Path, monkeypatch):
+    """If signal flips right as the lock is acquired, write must neither create dirs nor modify disk."""
+    from contextlib import asynccontextmanager
+    import pytest
+    from agent_core.tools import write as write_module
+    from agent_core.types import ToolExecutionError
+
+    signal = asyncio.Event()
+    real_lock = write_module.file_mutation_lock
+
+    @asynccontextmanager
+    async def lock_then_cancel(file_path: str, *, signal=None):
+        async with real_lock(file_path, signal=signal) as key:
+            if signal is not None:
+                signal.set()
+            yield key
+
+    monkeypatch.setattr(write_module, "file_mutation_lock", lock_then_cancel)
+    tool = WriteTool(cwd=str(tmp_path))
+    with pytest.raises(ToolExecutionError) as err:
+        _run(tool.execute("w-cancel", {"path": "NestedDir/NewFile.txt", "content": "nope"}, signal=signal))
+    assert err.value.status == "cancelled"
+    assert not (tmp_path / "NestedDir").exists()

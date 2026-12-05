@@ -163,6 +163,10 @@ class InteractiveMode:
         self._pending_tools: dict[str, ToolExecutionComponent] = {}
         #: Alias kept for legacy code paths / clarity.
         self._tool_cards = self._pending_tools
+        #: Historical tool cards keyed by (assistant_entry_id, tool_call_id) for in-place recovery updates.
+        self._recovery_cards: dict[tuple[str, str], ToolExecutionComponent] = {}
+        #: User message already rendered on screen before session_manager persists it.
+        self._pending_user_message: str | None = None
 
         # ── Status indicator (working / compaction) ──────────────────────
         self._active_status_indicator: StatusIndicator | None = None
@@ -484,12 +488,14 @@ class InteractiveMode:
                 expanded = expand_prompt_template(text, self._prompt_templates)
                 if expanded != text:
                     # Show the expanded prompt as the user message, then run it.
+                    self._pending_user_message = expanded
                     self._add_user_message(expanded)
                     self._is_responding = True
                     self.editor.disable_submit = True
                     try:
                         await self._respond(expanded)
                     finally:
+                        self._pending_user_message = None
                         self._is_responding = False
                         self.editor.disable_submit = False
                         self._refresh_footer()
@@ -514,12 +520,14 @@ class InteractiveMode:
             # Bare "!" with no command → fall through to normal message.
 
         # Normal message.
+        self._pending_user_message = text
         self._add_user_message(text)
         self._is_responding = True
         self.editor.disable_submit = True
         try:
             await self._respond(text)
         finally:
+            self._pending_user_message = None
             self._is_responding = False
             self.editor.disable_submit = False
             self._refresh_footer()
@@ -536,6 +544,7 @@ class InteractiveMode:
         """
         key = self._effective_api_key()
         if not key and not self._session._config.get_api_key:
+            self._pending_user_message = None
             env_var = self._provider_env_var_for_current_session() or "(provider env var)"
             self._add_system_message(
                 f"未配置 API key。用 /login 登录或设置 {env_var} 环境变量。")
@@ -554,6 +563,7 @@ class InteractiveMode:
             self._add_system_message(self.theme.fg("error", f"错误：{e}"))
         finally:
             unsub()
+            self._pending_user_message = None
             # If the run aborted before any message_start, drop any orphan.
             if self._streaming_component is not None:
                 self.chat_container.remove_child(self._streaming_component)
@@ -571,7 +581,7 @@ class InteractiveMode:
         etype = event.get("type")
 
         if etype == "edit_recovery_updated":
-            self._rebuild_chat_from_messages()
+            self._handle_edit_recovery_updated(event)
         elif etype == "agent_start":
             self._pending_tools.clear()
             label = (
@@ -730,7 +740,13 @@ class InteractiveMode:
     def _handle_message_end(self, event: dict) -> None:
         """Finalize the streaming component and flush pending tool errors."""
         msg = event.get("message")
-        if msg is None or getattr(msg, "role", None) != "assistant":
+        if msg is None:
+            return
+        role = getattr(msg, "role", None)
+        if role == "user":
+            self._pending_user_message = None
+            return
+        if role != "assistant":
             return
         if self._streaming_component is not None:
             self._streaming_component.update_content(msg)
@@ -776,7 +792,33 @@ class InteractiveMode:
         if card is not None:
             card.set_result(event.get("result"), event.get("is_error", False), event.get("status"))
             self._pending_tools.pop(tc_id, None)
+            entry_id = event.get("assistant_entry_id")
+            if isinstance(entry_id, str) and entry_id and tc_id:
+                recovery_cards = getattr(self, "_recovery_cards", None)
+                if isinstance(recovery_cards, dict):
+                    recovery_cards[(entry_id, tc_id)] = card
             self.tui.request_render()
+
+    def _handle_edit_recovery_updated(self, event: dict) -> None:
+        """Update checked edit cards in-place, falling back to rebuild only if untracked."""
+        results = event.get("results") or []
+        if not results:
+            return
+        cards = getattr(self, "_recovery_cards", None)
+        archived = getattr(getattr(self._session.session_manager, "header", None), "archived", False)
+        if isinstance(cards, dict) and all(
+            isinstance(result, ToolResultMessage)
+            and isinstance(result.details, dict)
+            and isinstance(result.details.get("assistantEntryId"), str)
+            and (result.details["assistantEntryId"], result.tool_call_id) in cards
+            for result in results
+        ):
+            for result in results:
+                key = (result.details["assistantEntryId"], result.tool_call_id)
+                cards[key].set_result(result, result.is_error, allow_recovery=not archived)
+            self.tui.request_render()
+            return
+        self._rebuild_chat_from_messages()
 
     def _handle_compaction_start(self, event: dict) -> None:
         """Show the compaction spinner."""
@@ -842,6 +884,7 @@ class InteractiveMode:
         self._displayed_plan_key = None
         self._pending_tools.clear()
         self._streaming_component = None
+        recovery_card_map: dict[tuple[str, str], ToolExecutionComponent] = {}
         try:
             entries = self._session.session_manager.get_branch()
         except Exception:
@@ -874,6 +917,8 @@ class InteractiveMode:
                     card = ToolExecutionComponent(block.name, block.id, block.arguments, theme=self.theme)
                     card.set_result("未找到执行结果；不能据此判断是否产生了副作用。", status="uncertain")
                     restored_tools[block.id] = card
+                    if isinstance(entry.id, str) and entry.id and isinstance(block.id, str) and block.id:
+                        recovery_card_map[(entry.id, block.id)] = card
                     if (projected := recovered.get((entry.id, block.id))) is not None:
                         recovery_cards.append((card, projected))
                     self._add_to_chat(card)
@@ -883,9 +928,13 @@ class InteractiveMode:
                     card = ToolExecutionComponent(msg.tool_name, msg.tool_call_id, {}, theme=self.theme)
                     self._add_to_chat(card)
                 card.set_result(msg, msg.is_error)
+        self._recovery_cards = recovery_card_map
         archived = getattr(getattr(self._session.session_manager, "header", None), "archived", False)
         for card, result in recovery_cards:
             card.set_result(result, result.is_error, allow_recovery=not archived)
+        pending_user = getattr(self, "_pending_user_message", None)
+        if isinstance(pending_user, str) and pending_user.strip():
+            self._add_user_message(pending_user)
         if hasattr(self, "_subagent_cards"):
             self._subagent_cards.clear()
             self._render_subagents()
@@ -1015,12 +1064,15 @@ class InteractiveMode:
         if not prompt:
             self._add_system_message(f"技能 `{name}` 的内容为空。")
             return True
-        self._add_user_message(f"应用技能 `{name}`：\n\n{prompt}")
+        display_text = f"应用技能 `{name}`：\n\n{prompt}"
+        self._pending_user_message = display_text
+        self._add_user_message(display_text)
         self._is_responding = True
         self.editor.disable_submit = True
         try:
             await self._respond(prompt)
         finally:
+            self._pending_user_message = None
             self._is_responding = False
             self.editor.disable_submit = False
             self._refresh_footer()
@@ -1052,6 +1104,8 @@ class InteractiveMode:
         self.chat_container.clear()
         self._displayed_plan_key = None
         self._tool_cards.clear()
+        self._recovery_cards = {}
+        self._pending_user_message = None
         self._print_welcome()
         self._add_system_message("对话已清空。")
         self._render_plan_state_controls()
@@ -1597,6 +1651,7 @@ class InteractiveMode:
             "请基于当前讨论整理一份决策完备的实施计划，并仅通过 submit_plan "
             "控制工具提交；不要执行计划。"
         )
+        self._pending_user_message = prompt
         self._add_user_message(prompt)
         self._is_responding = True
         self._is_submitting_plan = True
@@ -1609,6 +1664,7 @@ class InteractiveMode:
             ))
             await self._respond(prompt)
         finally:
+            self._pending_user_message = None
             self._is_responding = False
             self._is_submitting_plan = False
             self.editor.disable_submit = False
@@ -2001,6 +2057,8 @@ class InteractiveMode:
         self.chat_container.clear()
         self._displayed_plan_key = None
         self._tool_cards.clear()
+        self._recovery_cards = {}
+        self._pending_user_message = None
         self._print_welcome()
         self._refresh_footer()
         self._update_editor_border_color()
@@ -2479,10 +2537,13 @@ class InteractiveMode:
         if initial_prompt is not None:
             self._is_responding = True
             self.editor.disable_submit = True
-            self._add_user_message(initial_display_text or "[image attachment]")
+            display_text = initial_display_text or "[image attachment]"
+            self._pending_user_message = display_text
+            self._add_user_message(display_text)
             try:
                 await self._respond(initial_prompt)
             finally:
+                self._pending_user_message = None
                 self._is_responding = False
                 self.editor.disable_submit = False
 

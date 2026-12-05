@@ -71,6 +71,8 @@ def _make_mode():
     obj._streaming_component = None
     obj._pending_tools = {}
     obj._tool_cards = obj._pending_tools
+    obj._recovery_cards = {}
+    obj._pending_user_message = None
     obj._active_status_indicator = None
     obj._is_responding = False
 
@@ -85,6 +87,7 @@ def _make_mode():
     obj._handle_message_end = InteractiveMode._handle_message_end.__get__(obj, SimpleNamespace)
     obj._handle_tool_start = InteractiveMode._handle_tool_start.__get__(obj, SimpleNamespace)
     obj._handle_tool_end = InteractiveMode._handle_tool_end.__get__(obj, SimpleNamespace)
+    obj._handle_edit_recovery_updated = InteractiveMode._handle_edit_recovery_updated.__get__(obj, SimpleNamespace)
     obj._handle_compaction_start = InteractiveMode._handle_compaction_start.__get__(obj, SimpleNamespace)
     obj._handle_compaction_end = InteractiveMode._handle_compaction_end.__get__(obj, SimpleNamespace)
     obj._show_status_indicator = InteractiveMode._show_status_indicator.__get__(obj, SimpleNamespace)

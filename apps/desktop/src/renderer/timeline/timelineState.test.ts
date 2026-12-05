@@ -970,4 +970,119 @@ describe("timeline state", () => {
     ]);
     expect(project(persistedState)).toEqual(project(liveState));
   });
+
+  it("preserves historical edit recovery cards when a live edit reuses the same toolCallId", () => {
+    const duplicateCallId = "call-edit-dup";
+    const oldAssistant: AgentMessage = assistant([
+      { type: "toolCall", id: duplicateCallId, name: "edit", arguments: { path: "old.txt", edits: [{ oldText: "a = 1", newText: "a = 10" }] } },
+    ], { timestamp: 10 });
+    const oldPendingResult: AgentMessage = {
+      role: "toolResult",
+      tool_call_id: duplicateCallId,
+      tool_name: "edit",
+      content: [{ type: "text", text: "old.txt 的编辑结果待核对。" }],
+      status: "uncertain",
+      is_error: true,
+      details: { code: "EDIT_RECOVERY_PENDING", retryable: false, assistantEntryId: "entry-old" },
+      timestamp: 10,
+    };
+
+    const restored = createTimelineStateFromMessages([oldAssistant, oldPendingResult], "session-1");
+    const afterLive = reduceRuntimeEventBatch(restored, [
+      runtimeEvent(1, "run.started", { text: "编辑 new.txt" }, "run-new"),
+      runtimeEvent(2, "edit_recovery_updated", {
+        session_id: "session-1",
+        results: [{
+          ...oldPendingResult,
+          content: [{ type: "text", text: "old.txt 仍是原版本，可重试原编辑。" }],
+          details: { code: "EDIT_RECOVERY_PENDING", retryable: true, assistantEntryId: "entry-old" },
+        }],
+      }, "run-new"),
+      runtimeEvent(3, "tool_execution_start", {
+        tool_call_id: duplicateCallId,
+        assistantEntryId: "entry-new",
+        tool_name: "edit",
+        args: { path: "new.txt", edits: [{ oldText: "b = 1", newText: "b = 2" }] },
+        status: "pending",
+      }, "run-new"),
+      runtimeEvent(4, "approval.requested", {
+        approvalId: "approval-new",
+        toolCallId: duplicateCallId,
+        assistantEntryId: "entry-new",
+        toolName: "edit",
+        args: { path: "new.txt", edits: [{ oldText: "b = 1", newText: "b = 2" }] },
+      }, "run-new"),
+      runtimeEvent(5, "tool_execution_running", {
+        tool_call_id: duplicateCallId,
+        assistantEntryId: "entry-new",
+        tool_name: "edit",
+      }, "run-new"),
+      runtimeEvent(6, "tool_execution_end", {
+        tool_call_id: duplicateCallId,
+        assistantEntryId: "entry-new",
+        tool_name: "edit",
+        result: {
+          content: [{ type: "text", text: "Successfully replaced 1 block(s) in new.txt." }],
+          details: { patch: "--- new.txt\n+++ new.txt\n-b = 1\n+b = 2" },
+        },
+        status: "completed",
+        is_error: false,
+      }, "run-new"),
+      runtimeEvent(7, "run.completed", {}, "run-new"),
+    ]);
+
+    const tools = selectTimelineItems(afterLive).filter((item): item is TimelineToolItem => item.kind === "tool");
+    expect(tools).toHaveLength(2);
+    expect(tools[0]).toMatchObject({
+      toolCallId: duplicateCallId,
+      assistantEntryId: "entry-old",
+      args: { path: "old.txt" },
+      status: "uncertain",
+      result: { details: { code: "EDIT_RECOVERY_PENDING", retryable: true, assistantEntryId: "entry-old" } },
+    });
+    expect(tools[1]).toMatchObject({
+      toolCallId: duplicateCallId,
+      assistantEntryId: "entry-new",
+      args: { path: "new.txt" },
+      status: "done",
+    });
+
+    // A later recovery approval for entry-old must target only old.txt and keep new.txt completed.
+    const retryingOld = reduceRuntimeEventBatch(afterLive, [
+      runtimeEvent(8, "approval.requested", {
+        approvalId: "approval-old",
+        toolCallId: duplicateCallId,
+        assistantEntryId: "entry-old",
+        toolName: "edit",
+        args: { path: "old.txt" },
+      }, null),
+    ]);
+    const toolsDuringRetry = selectTimelineItems(retryingOld).filter((item): item is TimelineToolItem => item.kind === "tool");
+    expect(toolsDuringRetry).toHaveLength(2);
+    expect(toolsDuringRetry[0]).toMatchObject({ status: "approval", approval: { approvalId: "approval-old" }, assistantEntryId: "entry-old" });
+    expect(toolsDuringRetry[1]).toMatchObject({ status: "done", assistantEntryId: "entry-new", args: { path: "new.txt" } });
+
+    // Even when live events omit assistantEntryId, historical cards must never be overwritten.
+    const unscopedLive = reduceRuntimeEventBatch(restored, [
+      runtimeEvent(1, "run.started", { text: "编辑 new.txt" }, "run-unscoped"),
+      runtimeEvent(2, "tool_execution_start", {
+        tool_call_id: duplicateCallId,
+        tool_name: "edit",
+        args: { path: "new.txt" },
+        status: "pending",
+      }, "run-unscoped"),
+      runtimeEvent(3, "tool_execution_end", {
+        tool_call_id: duplicateCallId,
+        tool_name: "edit",
+        result: { content: [{ type: "text", text: "done" }] },
+        status: "completed",
+        is_error: false,
+      }, "run-unscoped"),
+      runtimeEvent(4, "run.completed", {}, "run-unscoped"),
+    ]);
+    const unscopedTools = selectTimelineItems(unscopedLive).filter((item): item is TimelineToolItem => item.kind === "tool");
+    expect(unscopedTools).toHaveLength(2);
+    expect(unscopedTools[0]).toMatchObject({ args: { path: "old.txt" }, status: "uncertain", assistantEntryId: "entry-old" });
+    expect(unscopedTools[1]).toMatchObject({ args: { path: "new.txt" }, status: "done" });
+  });
 });

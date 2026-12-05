@@ -257,6 +257,7 @@ class ToolExecutionStartEvent(TypedDict):
     tool_name: str
     args: Any
     status: NotRequired[Literal["pending"]]
+    assistant_entry_id: NotRequired[str]
 
 
 class ToolExecutionRunningEvent(TypedDict):
@@ -264,6 +265,7 @@ class ToolExecutionRunningEvent(TypedDict):
     tool_call_id: str
     tool_name: str
     args: Any
+    assistant_entry_id: NotRequired[str]
 
 
 class ToolExecutionUpdateEvent(TypedDict):
@@ -272,6 +274,7 @@ class ToolExecutionUpdateEvent(TypedDict):
     tool_name: str
     args: Any
     partial_result: AgentToolResult
+    assistant_entry_id: NotRequired[str]
 
 
 class ToolExecutionEndEvent(TypedDict):
@@ -281,6 +284,7 @@ class ToolExecutionEndEvent(TypedDict):
     result: AgentToolResult
     is_error: bool
     status: NotRequired[ToolResultStatus]
+    assistant_entry_id: NotRequired[str]
 
 
 class TurnEndEvent(TypedDict):

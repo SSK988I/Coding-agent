@@ -9,7 +9,7 @@ import tempfile
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Any, Callable, Iterator
 
 from agent_llm import TextContent, ToolResultMessage
 
@@ -99,12 +99,12 @@ class EditRecovery:
                 raise ValueError("Unsupported edit journal version")
             yield db
 
-    async def _ensure_database(self) -> None:
+    async def _ensure_database(self, *, signal: Any = None) -> None:
         if self.path is None or self.path.exists():
             return
         # Publish a fully initialized database. A second tool may already be
         # preparing a different file in this session, with a different path lock.
-        async with file_mutation_lock(str(self.path)):
+        async with file_mutation_lock(str(self.path), signal=signal):
             if self.path.exists():
                 return
             fd, temporary = tempfile.mkstemp(dir=self.path.parent, suffix=".edits.tmp")
@@ -232,16 +232,20 @@ class EditRecovery:
         entries[:] = branch
 
     async def execute(self, tool: EditTool, assistant_entry_id: str, tool_call_id: str, params: dict,
-                      *, guard: EditGuard | None = None) -> AgentToolResult:
-        result = await self._run(tool, assistant_entry_id, tool_call_id, params, new=True, retry=False, guard=guard)
+                      *, guard: EditGuard | None = None, signal: Any = None) -> AgentToolResult:
+        result = await self._run(
+            tool, assistant_entry_id, tool_call_id, params, new=True, retry=False, guard=guard, signal=signal,
+        )
         assert result is not None
         return result
 
     async def recover(self, tool: EditTool, assistant_entry_id: str, tool_call_id: str, params: dict,
-                      *, retry: bool = False, guard: EditGuard | None = None) -> AgentToolResult | None:
+                      *, retry: bool = False, guard: EditGuard | None = None, signal: Any = None) -> AgentToolResult | None:
         """Reconcile only an existing intent. A new file write requires explicit retry."""
         try:
-            return await self._run(tool, assistant_entry_id, tool_call_id, params, new=False, retry=retry, guard=guard)
+            return await self._run(
+                tool, assistant_entry_id, tool_call_id, params, new=False, retry=retry, guard=guard, signal=signal,
+            )
         except (OSError, KeyError, ValueError, TypeError):
             # A damaged historical request or an inaccessible lock directory
             # must not prevent opening the rest of the session.
@@ -257,7 +261,7 @@ class EditRecovery:
         return None
 
     async def _run(self, tool: EditTool, entry: str, call: str, params: dict, *, new: bool,
-                   retry: bool, guard: EditGuard | None) -> AgentToolResult | None:
+                   retry: bool, guard: EditGuard | None, signal: Any = None) -> AgentToolResult | None:
         path, edits = _normalize_edits_params(params)
         key = (self.session_id, entry, call)
         request = _request(tool.cwd, path, edits)
@@ -270,67 +274,78 @@ class EditRecovery:
             return cached
 
         source_path = os.path.join(tool.cwd, path)
-        lock = resolved_file_lock(record.target) if record else file_mutation_lock(source_path)
-        async with lock as locked_path:
-            if guard is not None and (blocked := guard()) is not None:
-                return blocked
-            try:
-                record = self._load(key)
-            except _STORAGE_ERRORS:
-                return _unavailable()
-            cached = self._known(record, request)
-            if cached:
-                return cached
-            if record is None:
-                if not new:
-                    return None
-                prepared = tool.prepare_edit(path, edits)
-                if prepared.resolved_path != locked_path:
-                    return _error("EDIT_CONFLICT", f"{path} 在准备编辑期间改指其他文件。已保留当前内容。")
-                record = _Record("prepared", request, prepared.resolved_path, prepared.version,
-                                 prepared.before_hash, prepared.after_hash, prepared.result.content[0].text,
-                                 prepared.result.details["patch"])
-                try:
-                    await self._ensure_database()
-                    if guard is not None and (blocked := guard()) is not None:
-                        return blocked
-                    inserted = self._insert(key, record)
-                    if not inserted:
-                        winner = self._load(key)
-                        return self._known(winner, request) or _unavailable()
-                except _STORAGE_ERRORS:
-                    return _error("EDIT_PREPARE_FAILED", "无法保存编辑意图，文件尚未修改。请检查会话存储。")
+        lock = (
+            resolved_file_lock(record.target, signal=signal)
+            if record
+            else file_mutation_lock(source_path, signal=signal)
+        )
+        try:
+            async with lock as locked_path:
                 if guard is not None and (blocked := guard()) is not None:
                     return blocked
-                return self._commit(tool, prepared, key, record)
-            if locked_path != record.target or resolved_mutation_path(source_path) != record.target:
-                return self._finish(key, record, "conflicted")
-            try:
-                resolved, version, current = tool.inspect_file(path)
-                if resolved != locked_path or resolved != record.target:
-                    return self._finish(key, record, "conflicted")
-                if current == record.after:
-                    return self._finish(key, record, "completed")
-                if current != record.before or version != record.version:
-                    return self._finish(key, record, "conflicted")
-                if not record.version[1]:
-                    # Identical bytes alone cannot identify the original file.
+                try:
+                    record = self._load(key)
+                except _STORAGE_ERRORS:
                     return _unavailable()
-                if not retry:
-                    return _pending(path, verified=True)
-                prepared = tool.prepare_edit(path, edits)
-            except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
-                return self._finish(key, record, "conflicted")
-            except ToolExecutionError as exc:
-                if isinstance(exc.details, dict) and exc.details.get("code") == "EDIT_CONFLICT":
+                cached = self._known(record, request)
+                if cached:
+                    return cached
+                if record is None:
+                    if not new:
+                        return None
+                    prepared = tool.prepare_edit(path, edits)
+                    if prepared.resolved_path != locked_path:
+                        return _error("EDIT_CONFLICT", f"{path} 在准备编辑期间改指其他文件。已保留当前内容。")
+                    record = _Record("prepared", request, prepared.resolved_path, prepared.version,
+                                     prepared.before_hash, prepared.after_hash, prepared.result.content[0].text,
+                                     prepared.result.details["patch"])
+                    try:
+                        await self._ensure_database(signal=signal)
+                        if guard is not None and (blocked := guard()) is not None:
+                            return blocked
+                        inserted = self._insert(key, record)
+                        if not inserted:
+                            winner = self._load(key)
+                            return self._known(winner, request) or _unavailable()
+                    except _STORAGE_ERRORS:
+                        return _error("EDIT_PREPARE_FAILED", "无法保存编辑意图，文件尚未修改。请检查会话存储。")
+                    if guard is not None and (blocked := guard()) is not None:
+                        return blocked
+                    return self._commit(tool, prepared, key, record)
+                if locked_path != record.target or resolved_mutation_path(source_path) != record.target:
                     return self._finish(key, record, "conflicted")
-                return _unavailable()
-            except (OSError, ValueError, RuntimeError):
-                return _unavailable()
-            if (prepared.after_hash != record.after or prepared.before_hash != record.before
-                    or prepared.version != record.version or prepared.resolved_path != resolved):
-                return self._finish(key, record, "conflicted")
-            return self._commit(tool, prepared, key, record)
+                try:
+                    resolved, version, current = tool.inspect_file(path)
+                    if resolved != locked_path or resolved != record.target:
+                        return self._finish(key, record, "conflicted")
+                    if current == record.after:
+                        return self._finish(key, record, "completed")
+                    if current != record.before or version != record.version:
+                        return self._finish(key, record, "conflicted")
+                    if not record.version[1]:
+                        # Identical bytes alone cannot identify the original file.
+                        return _unavailable()
+                    if not retry:
+                        return _pending(path, verified=True)
+                    prepared = tool.prepare_edit(path, edits)
+                except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+                    return self._finish(key, record, "conflicted")
+                except ToolExecutionError as exc:
+                    if isinstance(exc.details, dict) and exc.details.get("code") == "EDIT_CONFLICT":
+                        return self._finish(key, record, "conflicted")
+                    return _unavailable()
+                except (OSError, ValueError, RuntimeError):
+                    return _unavailable()
+                if (prepared.after_hash != record.after or prepared.before_hash != record.before
+                        or prepared.version != record.version or prepared.resolved_path != resolved):
+                    return self._finish(key, record, "conflicted")
+                return self._commit(tool, prepared, key, record)
+        except ToolExecutionError as exc:
+            if exc.status == "cancelled":
+                if guard is not None and (blocked := guard()) is not None:
+                    return blocked
+                return AgentToolResult(content=[TextContent(text=str(exc))], status="cancelled", details=exc.details)
+            raise
 
     def _commit(self, tool: EditTool, prepared: PreparedEdit, key: tuple[str, str, str],
                 record: _Record) -> AgentToolResult:

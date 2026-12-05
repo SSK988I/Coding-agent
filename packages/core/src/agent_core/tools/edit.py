@@ -31,8 +31,14 @@ from typing import Any
 
 from agent_llm import TextContent
 
-from agent_core.tools._mutation import edit_conflict, file_mutation_lock, resolved_mutation_path
-from agent_core.types import AgentToolResult, PlanAccess
+from agent_core.tools._mutation import (
+    actual_mutation_path,
+    edit_conflict,
+    file_mutation_lock,
+    is_aborted,
+    resolved_mutation_path,
+)
+from agent_core.types import AgentToolResult, PlanAccess, ToolExecutionError
 
 EDIT_SCHEMA: dict = {
     "type": "object",
@@ -324,12 +330,13 @@ def _version(st: os.stat_result) -> FileVersion:
 
 
 def _read_target(source: str, *, writable: bool = False) -> tuple[str, os.stat_result, bytes]:
-    resolved = resolved_mutation_path(source)
-    if not stat.S_ISREG(os.stat(resolved).st_mode):
+    actual = actual_mutation_path(source)
+    resolved = os.path.normcase(actual)
+    if not stat.S_ISREG(os.stat(actual).st_mode):
         raise edit_conflict(source, "target is not a regular file")
     flags = os.O_RDWR if writable else os.O_RDONLY
     flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-    with os.fdopen(os.open(resolved, flags), "rb") as file:
+    with os.fdopen(os.open(actual, flags), "rb") as file:
         before = os.fstat(file.fileno())
         if not stat.S_ISREG(before.st_mode):
             raise edit_conflict(source, "target is not a regular file")
@@ -338,7 +345,7 @@ def _read_target(source: str, *, writable: bool = False) -> tuple[str, os.stat_r
         raw = file.read()
         if _version(before) != _version(os.fstat(file.fileno())):
             raise edit_conflict(source, "file changed during read")
-    if resolved != resolved_mutation_path(source) or _version(before) != _version(os.stat(resolved)):
+    if resolved != resolved_mutation_path(source) or _version(before) != _version(os.stat(actual)):
         raise edit_conflict(source, "target changed during read")
     return resolved, before, raw
 
@@ -459,13 +466,17 @@ class EditTool:
         params: dict,
         signal: Any = None,
     ) -> AgentToolResult:
+        if is_aborted(signal):
+            raise ToolExecutionError("Operation aborted", status="cancelled")
         path, edits = _normalize_edits_params(params)
 
         # Resolve relative to cwd.
         full_path = path if os.path.isabs(path) else os.path.join(self.cwd, path)
         full_path = os.path.normpath(full_path)
 
-        async with file_mutation_lock(full_path) as locked_path:
+        async with file_mutation_lock(full_path, signal=signal) as locked_path:
+            if is_aborted(signal):
+                raise ToolExecutionError("Operation aborted", status="cancelled")
             prepared = self.prepare_edit(path, edits)
             if prepared.resolved_path != locked_path:
                 raise edit_conflict(path, "target no longer matches the locked path")
@@ -520,48 +531,51 @@ class EditTool:
 
     def commit_edit(self, prepared: PreparedEdit) -> None:
         """Stage a complete file, revalidate the original, then atomically replace it."""
-        target = prepared.resolved_path
+        target_key = prepared.resolved_path
+        actual_target = actual_mutation_path(prepared.source_path)
+        if os.path.normcase(actual_target) != target_key:
+            raise edit_conflict(prepared.source_path, "original target changed")
 
         def original_metadata() -> os.stat_result:
             try:
                 resolved, metadata, raw = _read_target(prepared.source_path, writable=True)
             except (FileNotFoundError, NotADirectoryError) as exc:
                 raise edit_conflict(prepared.source_path, "original target disappeared") from exc
-            if (resolved != target or _version(metadata) != prepared.version
+            if (resolved != target_key or _version(metadata) != prepared.version
                     or hashlib.sha256(raw).hexdigest() != prepared.before_hash):
                 raise edit_conflict(prepared.source_path, "original file or contents changed")
             return metadata
 
         try:
-            before = os.stat(target)
+            before = os.stat(actual_target)
         except (FileNotFoundError, NotADirectoryError) as exc:
             raise edit_conflict(prepared.source_path, "original target disappeared") from exc
-        if _version(before) != prepared.version or resolved_mutation_path(prepared.source_path) != target:
+        if _version(before) != prepared.version or resolved_mutation_path(prepared.source_path) != target_key:
             raise edit_conflict(prepared.source_path, "original target changed")
-        fd, staged = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".coding-agent-edit-")
+        fd, staged = tempfile.mkstemp(dir=os.path.dirname(actual_target), prefix=".coding-agent-edit-")
         staged_identity = os.fstat(fd)
         replaced = False
         try:
             with os.fdopen(fd, "wb") as stream:
                 if os.name == "nt":
                     # A newly created Windows file inherits its directory ACL.
-                    _preserve_access(target, staged, before)
+                    _preserve_access(actual_target, staged, before)
                 stream.write(prepared.new_bytes)
                 stream.flush()
                 if os.name != "nt":
                     # mkstemp starts with mode 0600. Copy the final permissions
                     # after writing so write() cannot clear special mode bits.
-                    _preserve_access(target, staged, before)
+                    _preserve_access(actual_target, staged, before)
                 os.fsync(stream.fileno())
             current = original_metadata()
             if (current.st_mode != before.st_mode
                     or (os.name != "nt" and current.st_ctime_ns != before.st_ctime_ns)):
                 raise edit_conflict(prepared.source_path, "file metadata changed during staging")
-            if os.name == "nt" and _windows_permissions(target) != _windows_permissions(staged):
+            if os.name == "nt" and _windows_permissions(actual_target) != _windows_permissions(staged):
                 raise edit_conflict(prepared.source_path, "file access permissions changed during staging")
             if not os.path.samestat(staged_identity, os.lstat(staged)):
                 raise edit_conflict(prepared.source_path, "staging file was replaced")
-            os.replace(staged, target)
+            os.replace(staged, actual_target)
             replaced = True
         finally:
             if not replaced:

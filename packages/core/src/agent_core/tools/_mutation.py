@@ -4,18 +4,29 @@ from __future__ import annotations
 import asyncio
 import errno
 import hashlib
+import inspect
 import os
 import stat
 import threading
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
 
 from agent_core.types import ToolExecutionError
 
 
+def actual_mutation_path(path: str) -> str:
+    """Resolve symlinks and relative segments while preserving filename casing."""
+    return os.path.realpath(os.path.abspath(path))
+
+
 def resolved_mutation_path(path: str) -> str:
-    return os.path.normcase(os.path.realpath(os.path.abspath(path)))
+    """Canonical lock/identity key for ``path`` (case-folded on Windows)."""
+    return os.path.normcase(actual_mutation_path(path))
+
+
+def is_aborted(signal: Any) -> bool:
+    return bool(signal is not None and hasattr(signal, "is_set") and signal.is_set())
 
 
 def edit_conflict(path: str, reason: str) -> ToolExecutionError:
@@ -104,19 +115,45 @@ else:
             os.close(fd)  # Closing the last open description releases flock.
 
 
+async def _wait_for_lock_retry(signal: Any, delay: float) -> None:
+    if is_aborted(signal):
+        raise ToolExecutionError("Operation aborted", status="cancelled")
+    wait = getattr(signal, "wait", None)
+    if isinstance(signal, asyncio.Event) or inspect.iscoroutinefunction(wait):
+        assert wait is not None
+        try:
+            await asyncio.wait_for(wait(), timeout=delay)
+        except TimeoutError:
+            return
+        if is_aborted(signal):
+            raise ToolExecutionError("Operation aborted", status="cancelled")
+        return
+    await asyncio.sleep(delay)
+
+
 @asynccontextmanager
-async def resolved_file_lock(key: str) -> AsyncIterator[str]:
+async def resolved_file_lock(key: str, *, signal: Any = None) -> AsyncIterator[str]:
     """Lock an already identified target, including its name after a move or deletion."""
+    if is_aborted(signal):
+        raise ToolExecutionError("Operation aborted", status="cancelled")
     with _path_lock(key) as try_acquire:
         while not try_acquire():
-            await asyncio.sleep(0.025)
+            if is_aborted(signal):
+                raise ToolExecutionError("Operation aborted", status="cancelled")
+            await _wait_for_lock_retry(signal, 0.025)
+        if is_aborted(signal):
+            raise ToolExecutionError("Operation aborted", status="cancelled")
         yield key
 
 
 @asynccontextmanager
-async def file_mutation_lock(file_path: str) -> AsyncIterator[str]:
+async def file_mutation_lock(file_path: str, *, signal: Any = None) -> AsyncIterator[str]:
+    if is_aborted(signal):
+        raise ToolExecutionError("Operation aborted", status="cancelled")
     key = resolved_mutation_path(file_path)
-    async with resolved_file_lock(key):
+    async with resolved_file_lock(key, signal=signal):
+        if is_aborted(signal):
+            raise ToolExecutionError("Operation aborted", status="cancelled")
         if resolved_mutation_path(file_path) != key:
             raise edit_conflict(file_path, "target path changed while waiting for the file lock")
         yield key

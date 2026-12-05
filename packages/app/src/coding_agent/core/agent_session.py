@@ -834,9 +834,24 @@ class AgentSession:
             return call
         return replace(call, arguments={**call.arguments, "path": os.path.abspath(os.path.join(tool.cwd, path))})
 
+    @staticmethod
+    def _projected_edit_messages(messages: list) -> dict[tuple[str, str], ToolResultMessage]:
+        return {
+            (message.details["assistantEntryId"], message.tool_call_id): message
+            for message in messages
+            if isinstance(message, ToolResultMessage)
+            and message.tool_name == "edit"
+            and isinstance(message.details, dict)
+            and isinstance(message.details.get("assistantEntryId"), str)
+            and message.details["assistantEntryId"]
+        }
+
     def _project_edit_results(self, messages: list, checked: dict | None = None) -> list:
         replacements: dict[int, dict[str, ToolResultMessage]] = {}
-        tool = self._edit_tool() or EditTool(cwd=self.session_manager.header.cwd or self.cwd)
+        existing = self._projected_edit_messages(messages)
+        active_edit_tool = self._edit_tool()
+        tool = active_edit_tool or EditTool(cwd=self.session_manager.header.cwd or self.cwd)
+        can_retry = active_edit_tool is not None and active_edit_tool in self._effective_tools()
         for item in branch_edits(self.session_manager.get_branch()):
             if not item.unresolved:
                 continue
@@ -844,22 +859,31 @@ class AgentSession:
             result = (checked or {}).get(key)
             if result is None:
                 result = self._edit_recovery.peek(*key, tool=self._source_edit_tool(key, tool), params=item.call.arguments)
+                prior = existing.get(key)
+                if (
+                    prior is not None
+                    and result is not None
+                    and result.status == "uncertain"
+                    and (result.details or {}).get("code") == "EDIT_RECOVERY_PENDING"
+                    and prior.status == "uncertain"
+                    and isinstance(prior.details, dict)
+                    and prior.details.get("code") == "EDIT_RECOVERY_PENDING"
+                ):
+                    if prior.details.get("retryable") and not can_retry:
+                        prior = replace(prior, details={**prior.details, "retryable": False})
+                    replacements.setdefault(id(item.assistant), {})[item.call.id] = prior
+                    continue
             if result is not None:
                 replacements.setdefault(id(item.assistant), {})[item.call.id] = as_message(item, result)
         return project_results(messages, replacements)
 
     def _update_edit_results(self, checked: dict) -> None:
-        def edit_results(messages):
-            return {
-                (message.details["assistantEntryId"], message.tool_call_id): message
-                for message in messages if isinstance(message, ToolResultMessage)
-                and message.tool_name == "edit" and isinstance(message.details, dict)
-                and "assistantEntryId" in message.details
-            }
-
-        previous = edit_results(self.state.messages)
+        previous = self._projected_edit_messages(self.state.messages)
         self.state.messages = self._project_edit_results(self.state.messages, checked)
-        changed = [item for key, item in edit_results(self.state.messages).items() if item != previous.get(key)]
+        changed = [
+            item for key, item in self._projected_edit_messages(self.state.messages).items()
+            if item != previous.get(key)
+        ]
         if changed:
             self._emit_event({"type": "edit_recovery_updated", "session_id": self.session_manager.header.id,
                               "results": changed})
@@ -884,6 +908,7 @@ class AgentSession:
         if tool is None:
             return
         checked = {}
+        aborted = False
         for item in branch_edits(manager.get_branch()):
             key = (item.entry_id, item.call.id)
             if not item.unresolved or (selected is not None and selected != key):
@@ -893,7 +918,8 @@ class AgentSession:
             if evidence is None or (evidence.details or {}).get("code") != "EDIT_RECOVERY_PENDING":
                 continue
             if manager.refresh_archived() or self._retry_abort_event.is_set():
-                return
+                aborted = True
+                break
             # Inspect only a path allowed by current policy. A historic grant is
             # never authority to read a different target or to write on resume.
             approval_call = self._edit_approval_call(item.call, source_tool)
@@ -913,20 +939,27 @@ class AgentSession:
                 BeforeToolCallContext(item.assistant, check_call, check_call.arguments, AgentContext(tools=self._tools)),
                 self._retry_abort_event,
             )
+            if self._retry_abort_event.is_set():
+                aborted = True
+                break
             if gate is not None and gate.block:
                 checked[key] = recovery_error("EDIT_RECOVERY_PENDING", gate.reason or "当前无法核对文件。",
                                               status="uncertain")
                 continue
             if guard() is not None:
-                return
-            result = await self._edit_recovery.recover(source_tool, *key, item.call.arguments, guard=guard)
+                aborted = True
+                break
+            result = await self._edit_recovery.recover(
+                source_tool, *key, item.call.arguments, guard=guard, signal=self._retry_abort_event,
+            )
             if result is not None:
-                if result.status == "blocked":
-                    return
+                if result.status in {"blocked", "cancelled"}:
+                    aborted = True
+                    break
                 if result.details and result.details.get("retryable") and tool not in self._effective_tools():
                     result = replace(result, details={**result.details, "retryable": False})
                 checked[key] = result
-        if manager is self.session_manager:
+        if manager is self.session_manager and (checked or not aborted):
             self._update_edit_results(checked)
 
     async def retry_edit(self, assistant_entry_id: str, tool_call_id: str) -> AgentToolResult:
@@ -971,10 +1004,12 @@ class AgentSession:
             blocked = guard()
             if blocked is not None:
                 return blocked
-            result = await self._edit_recovery.recover(source_tool, *key, item.call.arguments, retry=True, guard=guard)
+            result = await self._edit_recovery.recover(
+                source_tool, *key, item.call.arguments, retry=True, guard=guard, signal=signal,
+            )
             if result is None:
                 return recovery_error("EDIT_RECOVERY_UNAVAILABLE", "未找到原编辑记录。", status="uncertain")
-            if result.status != "blocked":
+            if result.status not in {"blocked", "cancelled"}:
                 self._update_edit_results({key: result})
             return result
         finally:
@@ -1557,7 +1592,8 @@ class AgentSession:
         validate_image_messages(
             convert_to_llm([*self._agent.state.messages, prospective_message]), self.model,
         )
-        branch_before = {entry.id for entry in self.session_manager.get_branch()}
+        manager = self.session_manager
+        branch_before = {entry.id for entry in manager.get_branch()}
         task_mode = _memory_mode or self._plan_state.mode
         query = _memory_query if _memory_query is not None else _message_text(message)
         base_prompt = self._build_effective_system_prompt()
@@ -1565,8 +1601,12 @@ class AgentSession:
         # can both pass the initial check while the first one is retrieving memory.
         self._is_processing = True
         self._retry_abort_event.clear()
+        self._agent.last_run_status = None
         try:
             await self._check_edit_recovery(manual=False)
+            if self._retry_abort_event.is_set() or self.session_manager is not manager:
+                self._agent.last_run_status = "cancelled"
+                return
             if (
                 _retrieve_memory
                 and self.memory_service is not None
@@ -1587,16 +1627,15 @@ class AgentSession:
                     self._agent.state.system_prompt = base_prompt
             else:
                 self._agent.state.system_prompt = base_prompt
-        except BaseException:
-            self._is_processing = False
-            self._agent.state.system_prompt = base_prompt
-            raise
 
-        self._compaction_orchestrator.reset_overflow_guard()
-        self._turn_index += 1
-        self._last_assistant_message = None
+            if self._retry_abort_event.is_set() or self.session_manager is not manager:
+                self._agent.last_run_status = "cancelled"
+                return
 
-        try:
+            self._compaction_orchestrator.reset_overflow_guard()
+            self._turn_index += 1
+            self._last_assistant_message = None
+
             if hasattr(self._agent, "_last_prompt_user_ids"):
                 self._agent._last_prompt_user_ids = []
             await self._agent.prompt(message)
@@ -1612,7 +1651,7 @@ class AgentSession:
             # Overflow recovery: the orchestrator stripped the errored assistant
             # message and compacted; re-prompt the original message once so the
             # user's request is retried against the compacted context.
-            if outcome is not None and outcome.need_retry:
+            if outcome is not None and outcome.need_retry and not self._retry_abort_event.is_set():
                 self._last_assistant_message = None
                 self._agent._next_prompt_retry_of = initial_prompt_ids
                 try:
@@ -1643,6 +1682,9 @@ class AgentSession:
                             "type": "memory_extraction_failed",
                             "error_code": "TASK_MEMORY",
                         })
+        except asyncio.CancelledError:
+            self._agent.last_run_status = "cancelled"
+            raise
         finally:
             self._is_processing = False
             # Plan transitions may have changed the effective base prompt while

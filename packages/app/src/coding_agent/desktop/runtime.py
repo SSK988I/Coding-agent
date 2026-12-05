@@ -916,6 +916,9 @@ class DesktopRuntime:
             self._session.abort_compaction()
             return {"aborted": True}
         if self._session is None or self._run_task is None or self._run_task.done():
+            if self._session is not None and self._recovery_edit_entry is not None:
+                await self._session.abort()
+                return {"aborted": True}
             if self._session is not None and getattr(self._session, "subagents", None) is not None and self._session.subagents.has_active:
                 await self._session.subagents.aclose()
                 return {"aborted": True}
@@ -1009,12 +1012,27 @@ class DesktopRuntime:
         self._native_search_decision = (run_id, allowed)
         return allowed
 
+    def _assistant_entry_id(self, assistant: Any) -> str | None:
+        if self._recovery_edit_entry:
+            return self._recovery_edit_entry
+        if self._session is None or assistant is None:
+            return None
+        manager = getattr(self._session, "session_manager", None)
+        get_branch = getattr(manager, "get_branch", None)
+        if not callable(get_branch):
+            return None
+        for entry in reversed(get_branch()):
+            if getattr(entry, "message", None) is assistant:
+                return entry.id
+        return None
+
     async def _request_approval(
         self, context: BeforeToolCallContext | None, signal: asyncio.Event,
     ) -> BeforeToolCallResult | None:
         approval_id = uuid.uuid4().hex
         future = asyncio.get_running_loop().create_future()
         self._approvals[approval_id] = future
+        entry_id = self._assistant_entry_id(context.assistant_message) if context is not None else None
         self._publish(
             "approval.requested" if context is not None else "permission.networkRequested",
             {
@@ -1022,7 +1040,7 @@ class DesktopRuntime:
                 "toolCallId": context.tool_call.id,
                 "toolName": context.tool_call.name,
                 "args": context.args,
-                **({"assistantEntryId": self._recovery_edit_entry} if self._recovery_edit_entry else {}),
+                **({"assistantEntryId": entry_id} if entry_id else {}),
             } if context is not None else {
                 "approvalId": approval_id,
                 "message": "是否允许本次任务使用联网搜索？",
@@ -1038,7 +1056,11 @@ class DesktopRuntime:
             if not done:
                 self._publish(
                     "approval.expired",
-                    {"approvalId": approval_id, "toolCallId": context.tool_call.id if context else None},
+                    {
+                        "approvalId": approval_id,
+                        "toolCallId": context.tool_call.id if context else None,
+                        **({"assistantEntryId": entry_id} if entry_id else {}),
+                    },
                 )
                 return BeforeToolCallResult(block=True, reason="工具审批已超时", status="timed_out")
             approved = future in done and future.result() and not signal.is_set()
@@ -1391,6 +1413,13 @@ class DesktopRuntime:
             payload = {key: value for key, value in event.items() if key != "type"}
             if event_type == "message_end" and payload.pop("internal_retry", False):
                 payload["internalRetry"] = True
+            if event_type in {
+                "tool_execution_start", "tool_execution_running",
+                "tool_execution_update", "tool_execution_end",
+            }:
+                entry_id = payload.pop("assistant_entry_id", None)
+                if isinstance(entry_id, str) and entry_id:
+                    payload["assistantEntryId"] = entry_id
         self._publish(event_type, payload)
         if event_type in {"message_end", "turn_end", "agent_end", "auto_compaction_end", "compaction_end"}:
             self._publish_stats()
@@ -1460,6 +1489,8 @@ class DesktopRuntime:
     def _ensure_no_active_run(self, message: str) -> None:
         if self._session is not None and getattr(self._session, "is_compacting", False):
             raise RpcError("COMPACTION_IN_PROGRESS", "上下文压缩中，请先停止压缩")
+        if self._recovery_edit_entry is not None:
+            raise RpcError("RUN_IN_PROGRESS", message)
         if self._run_task is not None and not self._run_task.done():
             raise RpcError("RUN_IN_PROGRESS", message)
 

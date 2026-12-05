@@ -133,13 +133,177 @@ def test_stdio_resolves_sensitive_edit_check_approval_while_rpc_is_pending(tmp_p
             approval = await asyncio.wait_for(approvals.get(), 2)
             assert approval["assistantEntryId"] == source.id and approval["toolCallId"] == CALL_ID
             assert "check" not in wire.responses
+            from coding_agent.desktop.protocol import RpcError
+            with pytest.raises(RpcError) as dup_err:
+                await runtime.dispatch("edit.check", scope)
+            assert dup_err.value.code == "RUN_IN_PROGRESS"
+            with pytest.raises(RpcError) as run_err:
+                await runtime.dispatch("run.start", {"text": "hi"})
+            assert run_err.value.code == "RUN_IN_PROGRESS"
+            assert runtime._recovery_edit_entry == source.id
             wire.send("allow", "approval.resolve", approvalId=approval["approvalId"], approved=True)
             assert (await wire.response("allow"))["result"]["resolved"]
             checked = (await wire.response("check"))["result"]
             result, = [message for message in checked["messages"] if message["role"] == "toolResult"]
             assert result["details"]["retryable"]
             assert target.read_bytes() == ORIGINAL
+
+            # Verify out-of-band run.abort cleanly cancels a pending sensitive recovery approval.
+            wire.send("retry", "edit.retry", **scope)
+            retry_approval = await asyncio.wait_for(approvals.get(), 2)
+            assert retry_approval["assistantEntryId"] == source.id
+            wire.send("abort-retry", "run.abort")
+            assert (await wire.response("abort-retry"))["result"]["aborted"] is True
+            aborted = (await wire.response("retry"))["result"]
+            assert aborted["result"]["status"] == "cancelled"
+            assert target.read_bytes() == ORIGINAL
         finally:
             await wire.close(serving)
+
+    asyncio.run(scenario())
+
+
+def test_tui_submit_preserves_user_message_when_auto_recovery_updates_cards(interrupted):
+    from types import SimpleNamespace
+    from coding_agent.modes.interactive.components.user_message import UserMessageComponent
+
+    target, manager, entry_id = interrupted
+
+    async def scenario():
+        session = open_runtime(target.parent, manager)
+        session.agent.stream_fn = lambda *_: reply(AssistantMessage(content=[TextContent(text="已收到并继续")]))
+        mode = _make_mode()
+        mode._session = session
+        mode._prompt_templates = []
+        mode.editor = SimpleNamespace(disable_submit=False)
+        mode._footer = Mock()
+        mode._refresh_footer = Mock()
+        mode._effective_api_key = lambda: "test-key"
+        mode._add_user_message = InteractiveMode._add_user_message.__get__(mode, SimpleNamespace)
+        mode._respond = InteractiveMode._respond.__get__(mode, SimpleNamespace)
+        mode._on_submit = InteractiveMode._on_submit.__get__(mode, SimpleNamespace)
+
+        try:
+            # 1. Normal path: session opened with recoverable edit card rendered first.
+            mode._rebuild_chat_from_messages()
+            await mode._on_submit("请继续处理这个文件")
+            rendered = ["\n".join(child.render(240)) for child in mode.chat_container.children]
+            user_indices = [
+                idx for idx, child in enumerate(mode.chat_container.children)
+                if isinstance(child, UserMessageComponent) and "请继续处理这个文件" in rendered[idx]
+            ]
+            reply_indices = [idx for idx, text in enumerate(rendered) if "已收到并继续" in text]
+            assert len(user_indices) == 1
+            assert len(reply_indices) == 1
+            assert user_indices[0] < reply_indices[0]
+            card, = [child for child in mode.chat_container.children if isinstance(child, ToolExecutionComponent)]
+            assert f"/retry-edit {entry_id} {CALL_ID}" in "\n".join(card.render(240))
+
+            # 2. Fallback rebuild path: even if _recovery_cards is empty before submit,
+            # the uncommitted user bubble must survive _rebuild_chat_from_messages().
+            mode._recovery_cards.clear()
+            mode._pending_user_message = "尚未落盘的消息"
+            mode._rebuild_chat_from_messages()
+            rebuilt_users = [
+                "\n".join(child.render(240))
+                for child in mode.chat_container.children
+                if isinstance(child, UserMessageComponent)
+            ]
+            assert any("尚未落盘的消息" in text for text in rebuilt_users)
+        finally:
+            await session.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_desktop_runtime_abort_during_auto_recovery_emits_cancelled_without_model_call(interrupted, monkeypatch):
+    from agent_core.tools._mutation import file_mutation_lock
+
+    target, manager, _entry_id = interrupted
+
+    async def scenario():
+        entered_gate = asyncio.Event()
+
+        def gate(context, _signal):
+            if context.tool_call.id == CALL_ID:
+                entered_gate.set()
+
+        session = open_runtime(target.parent, manager, before_tool_call=gate)
+        model_calls = 0
+
+        def provider(*_args):
+            nonlocal model_calls
+            model_calls += 1
+            return reply(AssistantMessage(content=[TextContent(text="Unexpected")]))
+
+        session.agent.stream_fn = provider
+        events: list[dict] = []
+        runtime = DesktopRuntime(events.append)
+        runtime._workspace = target.parent
+        runtime._session = session
+        runtime._unsubscribe = session.on_event(runtime._on_session_event)
+        wire = Wire()
+        serving = wire.start(monkeypatch, runtime)
+        try:
+            async with file_mutation_lock(str(target)):
+                wire.send("start", "run.start", text="继续")
+                start_resp = await wire.response("start")
+                assert start_resp["result"]["accepted"] is True
+                run_task = runtime._run_task
+                assert run_task is not None
+                await asyncio.wait_for(entered_gate.wait(), 2)
+                await asyncio.sleep(0.05)
+                wire.send("abort", "run.abort")
+                abort_resp = await wire.response("abort")
+                assert abort_resp["result"]["aborted"] is True
+                await asyncio.wait_for(run_task, 2)
+            event_types = [ev["event"]["type"] for ev in events]
+            assert "run.cancelled" in event_types
+            assert "run.completed" not in event_types
+            assert model_calls == 0
+            assert session.agent.last_run_status == "cancelled"
+        finally:
+            await wire.close(serving)
+
+    asyncio.run(scenario())
+
+
+def test_desktop_runtime_tags_live_tool_events_with_new_assistant_entry_id_on_duplicate_call_id(interrupted):
+    target, manager, old_entry_id = interrupted
+    new_target = target.parent / "new.txt"
+    new_target.write_bytes(ORIGINAL)
+
+    async def scenario():
+        session = open_runtime(target.parent, manager)
+        responses = iter([
+            edit_request(new_target.name),
+            AssistantMessage(content=[TextContent(text="Edited new.txt")]),
+        ])
+        session.agent.stream_fn = lambda *_: reply(next(responses))
+        events: list[dict] = []
+        runtime = DesktopRuntime(events.append)
+        runtime._workspace = target.parent
+        runtime._session = session
+        unsub = session.on_event(runtime._on_session_event)
+        try:
+            await session.prompt("Edit new.txt")
+        finally:
+            unsub()
+            await session.aclose()
+
+        tool_events = [
+            ev["event"] for ev in events
+            if ev["event"]["type"] in {"tool_execution_start", "tool_execution_running", "tool_execution_end"}
+            and ev["event"]["payload"].get("tool_call_id") == CALL_ID
+        ]
+        assert [ev["type"] for ev in tool_events] == [
+            "tool_execution_start", "tool_execution_running", "tool_execution_end",
+        ]
+        entry_ids = {ev["payload"].get("assistantEntryId") for ev in tool_events}
+        assert len(entry_ids) == 1
+        new_entry_id, = entry_ids
+        assert isinstance(new_entry_id, str) and new_entry_id and new_entry_id != old_entry_id
+        assert target.read_bytes() == ORIGINAL
+        assert new_target.read_bytes() == EDITED
 
     asyncio.run(scenario())
