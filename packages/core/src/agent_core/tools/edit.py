@@ -584,3 +584,13 @@ class EditTool:
                         os.unlink(staged)
                 except FileNotFoundError:
                     pass
+
+
+def uses_builtin_edit_execution(tool: Any) -> bool:
+    """Return True only for an unmodified built-in ``EditTool`` instance."""
+    return (
+        type(tool) is EditTool
+        and getattr(tool, "name", None) == EditTool.name
+        and "execute" not in getattr(tool, "__dict__", {})
+    )
+

@@ -69,7 +69,7 @@ from agent_core.types import (
     BeforeToolCallContext,
     StreamFn,
 )
-from agent_core.tools.edit import EditTool
+from agent_core.tools.edit import uses_builtin_edit_execution
 
 
 # ─── public entry points ───────────────────────────────────────────────
@@ -742,7 +742,7 @@ async def _execute_prepared_tool_call(
             "type": "tool_execution_running", "tool_call_id": tc.id,
             "tool_name": tc.name, "args": args,
         })
-        if config.execute_edit is not None and isinstance(tool, EditTool):
+        if config.execute_edit is not None and uses_builtin_edit_execution(tool):
             result = await config.execute_edit(tool, assistant_message, tc, args, signal)
         elif _accepts_on_update(tool):
             result = await tool.execute(tc.id, args, signal, on_update)

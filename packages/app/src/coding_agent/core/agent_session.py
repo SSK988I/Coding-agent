@@ -61,6 +61,7 @@ from agent_core import (
     WriteTool,
 )
 from agent_core.prompts import build_system_prompt
+from agent_core.tools.edit import uses_builtin_edit_execution
 from agent_core.types import AgentContext, AgentToolResult
 from agent_core.session.edit_calls import branch_edits
 from coding_agent.core.session_edits import as_message, project_results, recovery_error
@@ -374,6 +375,9 @@ class AgentSession:
         #. config.system_prompt becomes custom_prompt.
         shell_kind = getattr(self._bash_tool, "shell_kind", "bash") if self._bash_tool else "bash"
         self._system_prompt = self._build_effective_system_prompt(shell_kind)
+
+        self._branch_edit_session_id: str | None = None
+        self._branch_edit_results: dict[tuple[str, str], ToolResultMessage] = {}
 
         # ── Agent ─────────────────────────────────────────────────────────
         # Wire convert_to_llm so custom message roles (bashExecution,
@@ -774,8 +778,10 @@ class AgentSession:
         if guard is not None:
             blocked = guard()
             if blocked is not None:
+                code = blocked.details.get("code") if isinstance(blocked.details, dict) else None
                 return BeforeToolCallResult(block=True, reason=blocked.content[0].text,
-                                            code="EDIT_BLOCKED", status=blocked.status)
+                                            code=code if isinstance(code, str) and code else "EDIT_BLOCKED",
+                                            status=blocked.status)
         if context.tool_call.name == "web_search":
             # The permission dialog may yield while Plan becomes ready or the
             # search capability is revoked. Approval does not pin old policy.
@@ -803,7 +809,9 @@ class AgentSession:
         plan = (self._plan_state.mode, self._plan_state.phase)
 
         def check() -> AgentToolResult | None:
-            if (signal.is_set() or manager is not self.session_manager or leaf != manager.leaf_id
+            if signal.is_set():
+                return recovery_error("OPERATION_CANCELLED", "操作已取消。", status="cancelled")
+            if (manager is not self.session_manager or leaf != manager.leaf_id
                     or mode != self.permission_mode or plan != (self._plan_state.mode, self._plan_state.phase)
                     or manager.refresh_archived() or (needs_write and tool not in self._effective_tools())):
                 return recovery_error("EDIT_BLOCKED", "编辑已取消，或原会话、分支或权限已变更。", status="blocked")
@@ -818,7 +826,10 @@ class AgentSession:
         return recovery
 
     def _edit_tool(self) -> EditTool | None:
-        return next((tool for tool in self._development_tools if isinstance(tool, EditTool)), None)
+        return next(
+            (tool for tool in self._development_tools if isinstance(tool, EditTool) and uses_builtin_edit_execution(tool)),
+            None,
+        )
 
     def _source_edit_tool(self, key: tuple[str, str], fallback: EditTool) -> EditTool:
         cwd = self._edit_recovery.original_cwd(*key)
@@ -846,9 +857,21 @@ class AgentSession:
             and message.details["assistantEntryId"]
         }
 
-    def _project_edit_results(self, messages: list, checked: dict | None = None) -> list:
+    def _current_branch_edit_results(self) -> dict[tuple[str, str], ToolResultMessage]:
+        if getattr(self, "_branch_edit_session_id", None) != self.session_manager.header.id:
+            return {}
+        return dict(getattr(self, "_branch_edit_results", {}))
+
+    def _resolve_branch_edit_results(
+        self, messages: list, checked: dict | None = None,
+    ) -> tuple[dict[tuple[str, str], ToolResultMessage], dict[int, dict[str, ToolResultMessage]]]:
+        session_id = self.session_manager.header.id
+        existing = {
+            **self._current_branch_edit_results(),
+            **self._projected_edit_messages(messages),
+        }
+        resolved: dict[tuple[str, str], ToolResultMessage] = {}
         replacements: dict[int, dict[str, ToolResultMessage]] = {}
-        existing = self._projected_edit_messages(messages)
         active_edit_tool = self._edit_tool()
         tool = active_edit_tool or EditTool(cwd=self.session_manager.header.cwd or self.cwd)
         can_retry = active_edit_tool is not None and active_edit_tool in self._effective_tools()
@@ -871,17 +894,36 @@ class AgentSession:
                 ):
                     if prior.details.get("retryable") and not can_retry:
                         prior = replace(prior, details={**prior.details, "retryable": False})
+                    resolved[key] = prior
                     replacements.setdefault(id(item.assistant), {})[item.call.id] = prior
                     continue
             if result is not None:
-                replacements.setdefault(id(item.assistant), {})[item.call.id] = as_message(item, result)
+                projected = as_message(item, result)
+                resolved[key] = projected
+                replacements.setdefault(id(item.assistant), {})[item.call.id] = projected
+        self._branch_edit_session_id = session_id
+        self._branch_edit_results = resolved
+        return resolved, replacements
+
+    def recovered_edit_results(self) -> dict[tuple[str, str], ToolResultMessage]:
+        """Return recovered edit results for the active branch, including pre-compaction entries."""
+        if getattr(self._agent, "edit_recovery", None) is None:
+            return {}
+        resolved, _ = self._resolve_branch_edit_results(self.state.messages)
+        return dict(resolved)
+
+    def _project_edit_results(self, messages: list, checked: dict | None = None) -> list:
+        _, replacements = self._resolve_branch_edit_results(messages, checked)
         return project_results(messages, replacements)
 
     def _update_edit_results(self, checked: dict) -> None:
-        previous = self._projected_edit_messages(self.state.messages)
+        previous = {
+            **self._current_branch_edit_results(),
+            **self._projected_edit_messages(self.state.messages),
+        }
         self.state.messages = self._project_edit_results(self.state.messages, checked)
         changed = [
-            item for key, item in self._projected_edit_messages(self.state.messages).items()
+            item for key, item in self._current_branch_edit_results().items()
             if item != previous.get(key)
         ]
         if changed:

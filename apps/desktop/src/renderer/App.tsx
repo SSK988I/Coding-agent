@@ -35,6 +35,8 @@ export function App() {
     setIsAtBottom,
     resolveApproval,
     recoverEdit,
+    abortEditRecovery,
+    pendingEditRecovery,
     toggleToolGroup,
     planBadgeLabel,
     viewTurnChanges,
@@ -132,6 +134,26 @@ export function App() {
         </div>
       );
     }
+    const activeRecovery = pendingEditRecovery?.sessionId === workspace?.sessionId
+      ? pendingEditRecovery
+      : null;
+    const toolEntryId = item.tool.assistantEntryId
+      ?? (
+        item.tool.result
+        && typeof item.tool.result === "object"
+        && !Array.isArray(item.tool.result)
+        && (item.tool.result as Record<string, unknown>).details
+        && typeof (item.tool.result as Record<string, unknown>).details === "object"
+        && !Array.isArray((item.tool.result as Record<string, unknown>).details)
+        && typeof ((item.tool.result as Record<string, unknown>).details as Record<string, unknown>).assistantEntryId === "string"
+          ? ((item.tool.result as Record<string, unknown>).details as Record<string, unknown>).assistantEntryId as string
+          : undefined
+      );
+    const isRecoveringTool = Boolean(
+      activeRecovery
+      && item.tool.toolCallId === activeRecovery.toolCallId
+      && toolEntryId === activeRecovery.assistantEntryId,
+    );
     return (
       <div className="timeline-row">
         <TimelineToolGroupEntry
@@ -141,10 +163,13 @@ export function App() {
           cwd={workspace?.path}
           onResolveApproval={resolveApproval}
           onRecoverEdit={recoverEdit}
+          onAbortRecoverEdit={abortEditRecovery}
+          recovering={isRecoveringTool}
+          recoveryBusy={Boolean(activeRecovery) && !isRecoveringTool}
         />
       </div>
     );
-  }, [resolveApproval, recoverEdit, toggleToolGroup, workspace?.path, planBadgeLabel, viewTurnChanges]);
+  }, [resolveApproval, recoverEdit, abortEditRecovery, pendingEditRecovery, toggleToolGroup, workspace?.path, workspace?.sessionId, planBadgeLabel, viewTurnChanges]);
 
   useEffect(() => {
     if (!isAtBottom || renderTimelineItems.length === 0) return;

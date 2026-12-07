@@ -311,8 +311,10 @@ class Agent:
         leaf = manager.leaf_id
 
         def check_authority() -> AgentToolResult | None:
-            if (manager is not self.session_manager or manager.leaf_id != leaf or manager.refresh_archived()
-                    or (signal is not None and signal.is_set())):
+            if signal is not None and signal.is_set():
+                return AgentToolResult(content=[TextContent(text="操作已取消。")],
+                                       status="cancelled", details={"code": "OPERATION_CANCELLED"})
+            if manager is not self.session_manager or manager.leaf_id != leaf or manager.refresh_archived():
                 return AgentToolResult(content=[TextContent(text="文件编辑已停止，或原会话分支已变更。")],
                                        status="blocked", details={"code": "EDIT_BLOCKED"})
             return guard() if guard is not None else None

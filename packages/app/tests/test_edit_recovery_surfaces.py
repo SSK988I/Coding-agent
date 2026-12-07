@@ -307,3 +307,115 @@ def test_desktop_runtime_tags_live_tool_events_with_new_assistant_entry_id_on_du
         assert new_target.read_bytes() == EDITED
 
     asyncio.run(scenario())
+
+
+def test_tui_reopen_after_compaction_preserves_verified_pre_compaction_edit_and_diff(tmp_path, monkeypatch):
+    from agent_core.session.types import CompactionResult
+    from agent_llm import UserMessage
+    from coding_agent.modes.interactive.interactive_mode import _recovered_edit_results
+    from test_edit_crash_recovery import PATCH
+
+    monkeypatch.setenv("CODING_AGENT_HOME", str(tmp_path / "agent-home"))
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    target = workspace / "example.py"
+    target.write_bytes(ORIGINAL)
+    session_path = run_until_crash(workspace, "after-replace")
+    assert target.read_bytes() == EDITED
+
+    async def scenario():
+        # Step 1: reopen and verify the edit in the edit journal.
+        manager = SessionManager.open(session_path, sessions_dir=tmp_path / "sessions")
+        edit_entry_id = manager.get_branch()[-1].id
+        session = open_runtime(workspace, manager)
+        try:
+            await session.refresh_edit_recovery()
+        finally:
+            await session.aclose()
+
+        # Step 2: add a subsequent turn and compact with first_kept_entry_id after the edit.
+        next_user = manager.append_message(UserMessage(content="Next turn after edit"))
+        manager.append_message(AssistantMessage(content=[TextContent(text="Continued")]))
+        manager.append_compaction(CompactionResult(
+            summary="Summary of earlier edit",
+            first_kept_entry_id=next_user.id,
+            tokens_before=128,
+        ))
+        manager.flush()
+
+        # Step 3: reopen from disk and verify TUI restores the pre-compaction card with ok + diff.
+        reopened_manager = SessionManager.open(session_path, sessions_dir=tmp_path / "sessions")
+        compacted_messages = reopened_manager.build_session_context().messages
+        assert not any(
+            isinstance(msg, AssistantMessage)
+            and any(getattr(block, "id", None) == CALL_ID for block in msg.content)
+            for msg in compacted_messages
+        )
+        reopened = open_runtime(workspace, reopened_manager)
+        try:
+            recovered = _recovered_edit_results(reopened)
+            assert (edit_entry_id, CALL_ID) in recovered
+            assert recovered[(edit_entry_id, CALL_ID)].status == "completed"
+            assert recovered[(edit_entry_id, CALL_ID)].details["patch"] == PATCH
+
+            mode = _make_mode()
+            mode._session = reopened
+            mode._add_user_message = lambda _text: None
+            mode._rebuild_chat_from_messages()
+            cards = [child for child in mode.chat_container.children if isinstance(child, ToolExecutionComponent)]
+            assert len(cards) == 1
+            rendered = "\n".join(cards[0].render(240))
+            assert "结果未知" not in rendered
+            assert "edit → ok" in rendered
+            assert "-a = 1" in rendered
+            assert "+a = 10" in rendered
+        finally:
+            await reopened.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_stdio_abort_while_edit_retry_waits_for_file_lock_returns_cancelled_and_preserves_file(interrupted, monkeypatch):
+    from agent_core.tools._mutation import file_mutation_lock
+
+    target, manager, entry_id = interrupted
+
+    async def scenario():
+        entered_gate = asyncio.Event()
+
+        def gate(context, _signal):
+            if context.tool_call.name == "edit":
+                entered_gate.set()
+
+        wire = Wire()
+        runtime = DesktopRuntime(lambda _: None)
+        runtime._workspace = target.parent
+        runtime._session = open_runtime(target.parent, manager, before_tool_call=gate)
+        serving = wire.start(monkeypatch, runtime)
+        scope = {"sessionId": manager.header.id, "assistantEntryId": entry_id, "toolCallId": CALL_ID}
+        try:
+            wire.send("check", "edit.check", **scope)
+            checked = (await wire.response("check"))["result"]
+            checked_result, = [msg for msg in checked["messages"] if msg["role"] == "toolResult"]
+            assert checked_result["details"]["retryable"] is True
+
+            entered_gate.clear()
+            async with file_mutation_lock(str(target)):
+                wire.send("retry", "edit.retry", **scope)
+                await asyncio.wait_for(entered_gate.wait(), 2)
+                await asyncio.sleep(0.05)
+                assert "retry" not in wire.responses
+                wire.send("abort", "run.abort")
+                abort_resp = await wire.response("abort")
+                assert abort_resp["result"]["aborted"] is True
+                retry_resp = await asyncio.wait_for(wire.response("retry"), 2)
+                assert retry_resp["result"]["result"]["status"] == "cancelled"
+                retry_card, = [msg for msg in retry_resp["result"]["snapshot"]["messages"] if msg["role"] == "toolResult"]
+                assert retry_card["details"]["code"] == "EDIT_RECOVERY_PENDING"
+                assert retry_card["details"]["retryable"] is True
+            assert target.read_bytes() == ORIGINAL
+        finally:
+            await wire.close(serving)
+
+    asyncio.run(scenario())
+

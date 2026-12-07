@@ -75,6 +75,9 @@ export interface ToolCardProps {
   registry?: ToolRendererRegistry;
   onResolveApproval?: (approval: ToolApproval, approved: boolean) => void | Promise<void>;
   onRecoverEdit?: (action: "check" | "retry", assistantEntryId: string, toolCallId: string) => Promise<void>;
+  onAbortRecoverEdit?: () => void | Promise<void>;
+  recovering?: boolean;
+  recoveryBusy?: boolean;
   approvalPending?: boolean;
   chainedPrev?: boolean;
   chainedNext?: boolean;
@@ -869,6 +872,9 @@ export const ToolCard = memo(function ToolCard({
   registry = defaultToolRendererRegistry,
   onResolveApproval,
   onRecoverEdit,
+  onAbortRecoverEdit,
+  recovering = false,
+  recoveryBusy = false,
   approvalPending = false,
   chainedPrev = false,
   chainedNext = false,
@@ -885,9 +891,12 @@ export const ToolCard = memo(function ToolCard({
   const [userToggled, setUserToggled] = useState(false);
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
   const [showRawArgs, setShowRawArgs] = useState(false);
-  const [recovering, setRecovering] = useState(false);
+  const [localRecovering, setLocalRecovering] = useState(false);
+  const [abortingRecovery, setAbortingRecovery] = useState(false);
+  const isRecovering = Boolean(recovering || localRecovering);
   const details = isRecord(tool.result) && isRecord(tool.result.details) ? tool.result.details : undefined;
-  const recoveryEntry = tool.name === "edit" && tool.status === "uncertain"
+  const recoveryEntry = tool.name === "edit"
+    && (tool.status === "uncertain" || (isRecovering && (tool.status === "approval" || tool.status === "running")))
     && details?.code === "EDIT_RECOVERY_PENDING" && typeof details.assistantEntryId === "string"
     ? details.assistantEntryId : undefined;
   const attentionError = tool.status === "error" || tool.status === "blocked" || tool.status === "timed_out";
@@ -936,7 +945,7 @@ export const ToolCard = memo(function ToolCard({
       ].filter(Boolean).join(" ")}
       data-tool-category={renderer.category}
       data-tool-name={tool.name}
-      aria-busy={tool.status === "running"}
+      aria-busy={tool.status === "running" || isRecovering}
     >
       <header className="tool-card-view__header">
         <button
@@ -990,17 +999,47 @@ export const ToolCard = memo(function ToolCard({
           <div className="thread-box tool-card-view__box">
             <Renderer tool={tool} cwd={cwd} outputLimit={resolvedOutputLimit} />
             {recoveryEntry && tool.toolCallId && onRecoverEdit && (
-              <button type="button" disabled={recovering} className="tool-card-view__approval-accept"
-                onClick={async () => {
-                  setRecovering(true);
-                  try {
-                    await onRecoverEdit(details?.retryable === true ? "retry" : "check", recoveryEntry, tool.toolCallId!);
-                  } finally {
-                    setRecovering(false);
-                  }
-                }}>
-                {details?.retryable === true ? "重试原编辑" : "核对原编辑"}
-              </button>
+              <footer className="tool-card-view__approval">
+                <span>
+                  {isRecovering
+                    ? (details?.retryable === true ? "正在重试原编辑…" : "正在核对原编辑…")
+                    : (details?.retryable === true ? "原编辑尚未写入，可继续完成" : "原编辑结果待核对")}
+                </span>
+                <div>
+                  {isRecovering && onAbortRecoverEdit && (
+                    <button
+                      type="button"
+                      className="tool-card-view__approval-reject"
+                      disabled={abortingRecovery}
+                      onClick={async () => {
+                        setAbortingRecovery(true);
+                        try {
+                          await onAbortRecoverEdit();
+                        } finally {
+                          setAbortingRecovery(false);
+                        }
+                      }}
+                    >
+                      停止
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={isRecovering || recoveryBusy}
+                    className="tool-card-view__approval-accept"
+                    onClick={async () => {
+                      setLocalRecovering(true);
+                      try {
+                        await onRecoverEdit(details?.retryable === true ? "retry" : "check", recoveryEntry, tool.toolCallId!);
+                      } finally {
+                        setLocalRecovering(false);
+                      }
+                    }}
+                  >
+                    {details?.retryable === true ? "重试原编辑" : "核对原编辑"}
+                  </button>
+                </div>
+              </footer>
             )}
 
             {tool.approval && (

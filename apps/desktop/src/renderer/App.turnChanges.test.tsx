@@ -137,6 +137,50 @@ describe("desktop conversation turn changes", () => {
     expect(request).not.toHaveBeenCalledWith("run.start", expect.anything());
   });
 
+  it("allows stopping a pending edit retry from the card and restores retryable state on cancellation", async () => {
+    const callId = "call-stop-retry";
+    const scope = { sessionId: "session-1", assistantEntryId: "entry-stop", toolCallId: callId };
+    const pendingResult = {
+      role: "toolResult", tool_name: "edit", tool_call_id: callId, status: "uncertain", content: "编辑待完成",
+      details: { code: "EDIT_RECOVERY_PENDING", retryable: true, assistantEntryId: scope.assistantEntryId },
+    };
+    const assistant = { role: "assistant", content: [{ type: "toolCall", name: "edit", id: callId,
+      arguments: { path: "a.txt", edits: [{ oldText: "old", newText: "new" }] } }] };
+    current = { ...workspace(), messages: [assistant, pendingResult], turnChanges: [] };
+    const fallback = request.getMockImplementation()!;
+    let resolveRetry: ((value: unknown) => void) | null = null;
+    request.mockImplementation(async (method: string, params: Record<string, unknown> = {}) => {
+      if (method === "edit.retry") {
+        return await new Promise((resolve) => {
+          resolveRetry = resolve;
+        });
+      }
+      if (method === "run.abort") {
+        resolveRetry?.({
+          snapshot: { ...current, messages: [assistant, pendingResult] },
+          result: { status: "cancelled", content: [{ type: "text", text: "操作已取消。" }] },
+        });
+        return { aborted: true };
+      }
+      return fallback(method, params);
+    });
+    mount();
+    const retry = await screen.findByRole("button", { name: "重试原编辑" });
+    expect(screen.queryByRole("button", { name: "停止" })).not.toBeInTheDocument();
+    fireEvent.click(retry);
+    await waitFor(() => expect(screen.getByRole("button", { name: "重试原编辑" })).toBeDisabled());
+    const stop = await screen.findByRole("button", { name: "停止" });
+    expect(stop).toBeEnabled();
+    expect(request).toHaveBeenCalledWith("edit.retry", scope);
+    fireEvent.click(stop);
+    await waitFor(() => expect(request).toHaveBeenCalledWith("run.abort"));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "停止" })).not.toBeInTheDocument());
+    expect(screen.getByRole("button", { name: "重试原编辑" })).toBeEnabled();
+    expect(screen.getByText("计划修改")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(request).not.toHaveBeenCalledWith("run.start", expect.anything());
+  });
+
   it("opens a clicked file from its own run and expands that file in the changes sidebar", async () => {
     mount();
     await screen.findByText("First response");

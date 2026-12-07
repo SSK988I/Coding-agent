@@ -384,7 +384,8 @@ def test_original_retry_rechecks_the_live_session(workspace: Path, change: str) 
             elif change == "archive":
                 manager.set_archived(True)
             answer.set()
-            assert (await attempt).status == "blocked"
+            expected_status = "cancelled" if change in {"permission", "plan"} else "blocked"
+            assert (await attempt).status == expected_status
             if change == "plan":
                 session.enter_plan_mode()
                 assert (await session.retry_edit(source.id, CALL_ID)).status == "blocked"
@@ -617,6 +618,83 @@ def test_checking_second_edit_preserves_first_edit_retryable_state(workspace: Pa
             assert first.read_bytes() == EDITED
         finally:
             await reopened.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_custom_edit_tool_preserves_custom_execute_and_target_file(workspace: Path) -> None:
+    from agent_core import EditTool
+    from agent_core.types import AgentToolResult
+
+    target = workspace / "example.py"
+    assert target.read_bytes() == ORIGINAL
+
+    class PreviewEditTool(EditTool):
+        def __init__(self, cwd: str) -> None:
+            super().__init__(cwd=cwd)
+            self.calls = 0
+
+        async def execute(self, tool_call_id: str, params: dict, signal=None) -> AgentToolResult:
+            del tool_call_id, signal
+            self.calls += 1
+            return AgentToolResult(
+                content=[TextContent(text=f"Preview only for {params['path']}")],
+                details={"preview": True},
+            )
+
+    async def scenario() -> None:
+        # 1. Subclass overriding EditTool.execute() via AgentSessionConfig.tools.
+        preview = PreviewEditTool(cwd=str(workspace))
+        manager = SessionManager.create(cwd=str(workspace), sessions_dir=workspace.parent / "sessions")
+        session = AgentSession(AgentSessionConfig(
+            model=DEEPSEEK_MODELS["deepseek-flash"],
+            cwd=str(workspace),
+            session_manager=manager,
+            permission_mode="full_access",
+            tools=[preview],
+        ))
+        responses = iter([edit_request(), AssistantMessage(content=[TextContent(text="Previewed")])])
+        session.agent.stream_fn = lambda *_: reply(next(responses))
+        try:
+            await session.prompt("Preview edit example.py")
+            tool_results = [m for m in session.state.messages if isinstance(m, ToolResultMessage)]
+            assert len(tool_results) == 1
+            assert tool_results[0].content[0].text == "Preview only for example.py"
+            assert preview.calls == 1
+            assert target.read_bytes() == ORIGINAL
+        finally:
+            await session.aclose()
+
+        # 2. EditTool instance with an instance-level execute override.
+        patched = EditTool(cwd=str(workspace))
+        instance_calls = 0
+
+        async def custom_execute(tool_call_id: str, params: dict, signal=None) -> AgentToolResult:
+            nonlocal instance_calls
+            del tool_call_id, signal
+            instance_calls += 1
+            return AgentToolResult(content=[TextContent(text=f"Instance preview for {params['path']}")])
+
+        patched.execute = custom_execute  # type: ignore[method-assign]
+        manager2 = SessionManager.create(cwd=str(workspace), sessions_dir=workspace.parent / "sessions")
+        session2 = AgentSession(AgentSessionConfig(
+            model=DEEPSEEK_MODELS["deepseek-flash"],
+            cwd=str(workspace),
+            session_manager=manager2,
+            permission_mode="full_access",
+            tools=[patched],
+        ))
+        responses2 = iter([edit_request(), AssistantMessage(content=[TextContent(text="Instance previewed")])])
+        session2.agent.stream_fn = lambda *_: reply(next(responses2))
+        try:
+            await session2.prompt("Preview edit example.py again")
+            tool_results2 = [m for m in session2.state.messages if isinstance(m, ToolResultMessage)]
+            assert len(tool_results2) == 1
+            assert tool_results2[0].content[0].text == "Instance preview for example.py"
+            assert instance_calls == 1
+            assert target.read_bytes() == ORIGINAL
+        finally:
+            await session2.aclose()
 
     asyncio.run(scenario())
 

@@ -110,11 +110,17 @@ export const TimelineToolGroupEntry = memo(function TimelineToolGroupEntry({
   cwd,
   onResolveApproval,
   onRecoverEdit,
+  onAbortRecoverEdit,
+  recovering = false,
+  recoveryBusy = false,
 }: {
   tool: TimelineToolItem;
   railToneClass: string;
   isFirst: boolean;
   onRecoverEdit?: ToolCardProps["onRecoverEdit"];
+  onAbortRecoverEdit?: ToolCardProps["onAbortRecoverEdit"];
+  recovering?: boolean;
+  recoveryBusy?: boolean;
   cwd?: string;
   onResolveApproval?: (approval: TimelineApproval, approved: boolean) => void | Promise<void>;
 }) {
@@ -129,6 +135,9 @@ export const TimelineToolGroupEntry = memo(function TimelineToolGroupEntry({
           cwd={cwd}
           onResolveApproval={onResolveApproval}
           onRecoverEdit={onRecoverEdit}
+          onAbortRecoverEdit={onAbortRecoverEdit}
+          recovering={recovering}
+          recoveryBusy={recoveryBusy}
           defaultCollapsed
           nested
         />

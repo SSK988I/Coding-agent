@@ -103,6 +103,11 @@ _EDIT_RECOVERY_COMMANDS = (
 
 
 def _recovered_edit_results(session: AgentSession) -> dict[tuple[str, str], ToolResultMessage]:
+    resolver = getattr(session, "recovered_edit_results", None)
+    if callable(resolver):
+        resolved = resolver()
+        if isinstance(resolved, dict):
+            return resolved
     results = {}
     for message in getattr(getattr(session, "state", None), "messages", ()):
         if not isinstance(message, ToolResultMessage) or message.tool_name != "edit" or not isinstance(message.details, dict):

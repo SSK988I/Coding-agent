@@ -259,6 +259,18 @@ export function useDesktopSession() {
   const [pendingPlanAction, setPendingPlanAction] = useState<PendingPlanAction>(null);
   const [planSubmissionNotice, setPlanSubmissionNotice] = useState<string | null>(null);
   const planSubmissionRef = useRef<PlanSubmission | null>(null);
+  const [pendingEditRecovery, setPendingEditRecovery] = useState<{
+    sessionId: string;
+    assistantEntryId: string;
+    toolCallId: string;
+    action: "check" | "retry";
+  } | null>(null);
+  const pendingEditRecoveryRef = useRef<{
+    sessionId: string;
+    assistantEntryId: string;
+    toolCallId: string;
+    action: "check" | "retry";
+  } | null>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const didBootstrap = useRef(false);
   const rafQueue = useRef<RuntimeEvent[]>([]);
@@ -479,7 +491,10 @@ export function useDesktopSession() {
 
   const recoverEdit = useCallback(async (action: "check" | "retry", assistantEntryId: string, toolCallId: string) => {
     const sessionId = workspace?.sessionId;
-    if (!sessionId || workspaceSessionIdRef.current !== sessionId) return;
+    if (!sessionId || workspaceSessionIdRef.current !== sessionId || pendingEditRecoveryRef.current !== null) return;
+    const pending = { sessionId, assistantEntryId, toolCallId, action };
+    pendingEditRecoveryRef.current = pending;
+    setPendingEditRecovery(pending);
     setError(null);
     try {
       if (action === "check") {
@@ -488,15 +503,35 @@ export function useDesktopSession() {
       }
       const { snapshot, result } = await window.agent.request<{
         snapshot: SessionSnapshotPayload;
-        result: { status?: string; content: { text?: string }[] };
+        result: { status?: string; content: { text?: string }[] | string };
       }>("edit.retry", { sessionId, assistantEntryId, toolCallId });
       if (workspaceSessionIdRef.current !== sessionId) return;
       applySessionSnapshot(snapshot);
-      if (result.status && result.status !== "completed") setError(result.content[0]?.text ?? "原编辑尚未完成");
+      if (result.status && result.status !== "completed" && result.status !== "cancelled") {
+        const message = Array.isArray(result.content) ? result.content[0]?.text : result.content;
+        setError(message || "原编辑尚未完成");
+      }
     } catch (reason) {
       if (workspaceSessionIdRef.current === sessionId) setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      if (pendingEditRecoveryRef.current === pending) {
+        pendingEditRecoveryRef.current = null;
+        setPendingEditRecovery(null);
+      }
     }
   }, [workspace?.sessionId, applySessionSnapshot]);
+
+  const abortEditRecovery = useCallback(async () => {
+    const pending = pendingEditRecoveryRef.current;
+    if (!pending || workspaceSessionIdRef.current !== pending.sessionId) return;
+    try {
+      await window.agent.request("run.abort");
+    } catch (reason) {
+      if (workspaceSessionIdRef.current === pending.sessionId) {
+        setError(reason instanceof Error ? reason.message : String(reason));
+      }
+    }
+  }, []);
 
   const refreshSessionSnapshot = async () => {
     const snapshot = await window.agent.request<SessionSnapshotPayload>("session.snapshot");
@@ -1938,6 +1973,8 @@ export function useDesktopSession() {
     lastTimelineSignature,
     resolveApproval,
     recoverEdit: workspace?.archived || running || compacting ? undefined : recoverEdit,
+    abortEditRecovery,
+    pendingEditRecovery,
     toggleToolGroup,
     viewTurnChanges,
 
