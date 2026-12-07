@@ -14,8 +14,13 @@ from typing import Any
 
 from agent_llm import TextContent
 
-from agent_core.tools._mutation import file_mutation_lock
-from agent_core.types import AgentToolResult, PlanAccess
+from agent_core.tools._mutation import (
+    actual_mutation_path,
+    edit_conflict,
+    file_mutation_lock,
+    is_aborted,
+)
+from agent_core.types import AgentToolResult, PlanAccess, ToolExecutionError
 
 
 WRITE_SCHEMA: dict = {
@@ -65,6 +70,9 @@ class WriteTool:
         params: dict,
         signal: Any = None,
     ) -> AgentToolResult:
+        if is_aborted(signal):
+            raise ToolExecutionError("Operation aborted", status="cancelled")
+
         path = params["path"]
         content = params["content"]
 
@@ -74,13 +82,24 @@ class WriteTool:
 
         # Serialize per-realpath (shared with edit via _mutation) so concurrent
         # writes/edits to the same file don't interleave or clobber.
-        async with file_mutation_lock(full_path):
-            parent = os.path.dirname(full_path)
+        async with file_mutation_lock(full_path, signal=signal) as locked_key:
+            if is_aborted(signal):
+                raise ToolExecutionError("Operation aborted", status="cancelled")
+
+            target_path = actual_mutation_path(full_path)
+            if os.path.normcase(target_path) != locked_key:
+                raise edit_conflict(path, "target path changed while waiting for the file lock")
+
+            parent = os.path.dirname(target_path)
             if parent:
+                if is_aborted(signal):
+                    raise ToolExecutionError("Operation aborted", status="cancelled")
                 os.makedirs(parent, exist_ok=True)
 
+            if is_aborted(signal):
+                raise ToolExecutionError("Operation aborted", status="cancelled")
             try:
-                with open(full_path, "w", encoding="utf-8", newline="") as f:
+                with open(target_path, "w", encoding="utf-8", newline="") as f:
                     f.write(content)
             except OSError as e:
                 raise RuntimeError(f"Failed to write {path}: {e}") from e

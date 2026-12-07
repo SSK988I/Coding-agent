@@ -216,6 +216,9 @@ class AgentLoopConfig:
     # its transcript, but adopts the refreshed system prompt and tool set
     # before the next model request.
     refresh_context: "Callable[[], Awaitable[AgentContext] | AgentContext] | None" = None
+    # For the built-in edit only, the session binds the trusted assistant entry
+    # after normal argument validation and approval.
+    execute_edit: Callable[..., Awaitable[AgentToolResult]] | None = None
 
 
 # ─── Events ───────────────────────────────────
@@ -254,6 +257,7 @@ class ToolExecutionStartEvent(TypedDict):
     tool_name: str
     args: Any
     status: NotRequired[Literal["pending"]]
+    assistant_entry_id: NotRequired[str]
 
 
 class ToolExecutionRunningEvent(TypedDict):
@@ -261,6 +265,7 @@ class ToolExecutionRunningEvent(TypedDict):
     tool_call_id: str
     tool_name: str
     args: Any
+    assistant_entry_id: NotRequired[str]
 
 
 class ToolExecutionUpdateEvent(TypedDict):
@@ -269,6 +274,7 @@ class ToolExecutionUpdateEvent(TypedDict):
     tool_name: str
     args: Any
     partial_result: AgentToolResult
+    assistant_entry_id: NotRequired[str]
 
 
 class ToolExecutionEndEvent(TypedDict):
@@ -278,6 +284,7 @@ class ToolExecutionEndEvent(TypedDict):
     result: AgentToolResult
     is_error: bool
     status: NotRequired[ToolResultStatus]
+    assistant_entry_id: NotRequired[str]
 
 
 class TurnEndEvent(TypedDict):
