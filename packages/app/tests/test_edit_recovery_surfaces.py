@@ -418,4 +418,3 @@ def test_stdio_abort_while_edit_retry_waits_for_file_lock_returns_cancelled_and_
             await wire.close(serving)
 
     asyncio.run(scenario())
-

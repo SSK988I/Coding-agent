@@ -593,4 +593,3 @@ def uses_builtin_edit_execution(tool: Any) -> bool:
         and getattr(tool, "name", None) == EditTool.name
         and "execute" not in getattr(tool, "__dict__", {})
     )
-
