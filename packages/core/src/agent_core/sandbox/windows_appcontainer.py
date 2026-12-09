@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import uuid
+from dataclasses import dataclass
 from typing import Any
 
 from agent_core.sandbox.base import SandboxBackend, SandboxProbeResult, SandboxProcess
@@ -27,19 +28,30 @@ from agent_core.shell import ShellConfig
 # Win32 constants
 _SE_FILE_OBJECT = 1
 _DACL_SECURITY_INFORMATION = 0x00000004
+_UNPROTECTED_DACL_SECURITY_INFORMATION = 0x20000000
+_PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+_SE_DACL_PROTECTED = 0x1000
+_ACL_REVISION = 2
+_ACL_REVISION_DS = 4
+_ACL_SIZE_INFORMATION_CLASS = 2
+_INHERITED_ACE = 0x10
+_MAXDWORD = 0xFFFFFFFF
+_STANDARD_SID_ACE_TYPES = frozenset((0, 1, 9, 10))
+_SID_ALL_APPLICATION_PACKAGES = "S-1-15-2-1"
+_SID_ALL_RESTRICTED_APP_PACKAGES = "S-1-15-2-2"
+
 _GRANT_ACCESS = 1
-_DENY_ACCESS = 3
 _REVOKE_ACCESS = 4
 _NO_INHERITANCE = 0x0
 _SUB_CONTAINERS_AND_OBJECTS_INHERIT = 0x3
 _TRUSTEE_IS_SID = 0
 _TRUSTEE_IS_UNKNOWN = 0
 
-# Explicit rights (deliberately omitting WRITE_DAC and WRITE_OWNER so the
-# AppContainer process cannot alter ACLs to bypass sensitive-path DENY ACEs).
+# Explicit rights (deliberately omitting FILE_DELETE_CHILD, WRITE_DAC, and
+# WRITE_OWNER so the AppContainer process cannot alter ACLs or delete
+# protected sensitive entries via parent directory permissions).
 _FILE_READ_EXEC = 0x001200A9  # FILE_GENERIC_READ | FILE_GENERIC_EXECUTE
-_FILE_READ_WRITE_EXEC_DELETE = 0x001301FF  # READ | WRITE | EXECUTE | DELETE | FILE_DELETE_CHILD
-_FILE_ALL_ACCESS = 0x001F01FF
+_FILE_READ_WRITE_EXEC_DELETE = 0x001301BF  # FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE
 
 _SE_GROUP_ENABLED = 0x00000004
 _WIN_CAPABILITY_INTERNET_CLIENT_SID = 78
@@ -201,6 +213,31 @@ class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
     ]
 
 
+class _ACL_SIZE_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("AceCount", ctypes.c_uint32),
+        ("AclBytesInUse", ctypes.c_uint32),
+        ("AclBytesFree", ctypes.c_uint32),
+    ]
+
+
+class _ACE_HEADER(ctypes.Structure):
+    _fields_ = [
+        ("AceType", ctypes.c_uint8),
+        ("AceFlags", ctypes.c_uint8),
+        ("AceSize", ctypes.c_uint16),
+    ]
+
+
+@dataclass(frozen=True)
+class _ProtectedTarget:
+    """Saved DACL state for a sensitive in-workspace file or directory."""
+
+    path: str
+    was_protected: bool
+    restore_acl_buf: Any
+
+
 class _Win32Api:
     """Lazy-bound Win32 API facade initialized only on Windows."""
 
@@ -235,6 +272,42 @@ class _Win32Api:
             ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
         ]
         self.advapi32.CreateWellKnownSid.restype = ctypes.c_int
+
+        self.advapi32.ConvertStringSidToSidW.argtypes = [
+            ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_void_p),
+        ]
+        self.advapi32.ConvertStringSidToSidW.restype = ctypes.c_int
+
+        self.advapi32.IsValidSid.argtypes = [ctypes.c_void_p]
+        self.advapi32.IsValidSid.restype = ctypes.c_int
+
+        self.advapi32.EqualSid.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        self.advapi32.EqualSid.restype = ctypes.c_int
+
+        self.advapi32.GetSecurityDescriptorControl.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint16), ctypes.POINTER(ctypes.c_uint32),
+        ]
+        self.advapi32.GetSecurityDescriptorControl.restype = ctypes.c_int
+
+        self.advapi32.GetAclInformation.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int,
+        ]
+        self.advapi32.GetAclInformation.restype = ctypes.c_int
+
+        self.advapi32.GetAce.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p),
+        ]
+        self.advapi32.GetAce.restype = ctypes.c_int
+
+        self.advapi32.InitializeAcl.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+        ]
+        self.advapi32.InitializeAcl.restype = ctypes.c_int
+
+        self.advapi32.AddAce.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
+        ]
+        self.advapi32.AddAce.restype = ctypes.c_int
 
         self.advapi32.GetNamedSecurityInfoW.argtypes = [
             ctypes.c_wchar_p, ctypes.c_int, ctypes.c_uint32,
@@ -333,6 +406,168 @@ class _Win32Api:
         self.kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
         self.kernel32.GetExitCodeProcess.restype = ctypes.c_int
 
+    @staticmethod
+    def last_error() -> int:
+        fn = getattr(ctypes, "get_last_error", None)
+        if callable(fn):
+            val = fn()
+            if isinstance(val, int):
+                return val
+        return 0
+
+    def string_to_sid(self, sid_str: str) -> ctypes.c_void_p:
+        sid_ptr = ctypes.c_void_p()
+        if not self.advapi32.ConvertStringSidToSidW(sid_str, ctypes.byref(sid_ptr)):
+            err = self.last_error()
+            raise OSError(err, f"ConvertStringSidToSidW({sid_str}) failed with Win32 error {err}")
+        return sid_ptr
+
+    def _clone_acl(
+        self,
+        src_dacl: ctypes.c_void_p,
+        *,
+        skip_inherited: bool,
+        clear_inherited_flag: bool,
+        exclude_sids: tuple[int, ...] = (),
+    ) -> Any:
+        dacl_addr = int(src_dacl.value or 0)
+        if not dacl_addr:
+            raise OSError(0, "Cannot protect path with NULL DACL")
+        revision = int(ctypes.c_uint8.from_address(dacl_addr).value)
+        if revision not in (_ACL_REVISION, _ACL_REVISION_DS):
+            revision = _ACL_REVISION
+
+        size_info = _ACL_SIZE_INFORMATION()
+        if not self.advapi32.GetAclInformation(
+            src_dacl,
+            ctypes.byref(size_info),
+            ctypes.sizeof(size_info),
+            _ACL_SIZE_INFORMATION_CLASS,
+        ):
+            err = self.last_error()
+            raise OSError(err, f"GetAclInformation failed with Win32 error {err}")
+
+        # DWORD-aligned buffer sized for the 8-byte ACL header plus all kept ACEs.
+        buf_len = max(8, ((int(size_info.AclBytesInUse) + 3) // 4) * 4)
+        acl_buf = ctypes.create_string_buffer(buf_len)
+        if not self.advapi32.InitializeAcl(acl_buf, buf_len, revision):
+            err = self.last_error()
+            raise OSError(err, f"InitializeAcl failed with Win32 error {err}")
+
+        for idx in range(int(size_info.AceCount)):
+            ace_ptr = ctypes.c_void_p()
+            if not self.advapi32.GetAce(src_dacl, idx, ctypes.byref(ace_ptr)):
+                err = self.last_error()
+                raise OSError(err, f"GetAce({idx}) failed with Win32 error {err}")
+            ace_addr = int(ace_ptr.value or 0)
+            if not ace_addr:
+                continue
+            hdr = _ACE_HEADER.from_address(ace_addr)
+            ace_size = int(hdr.AceSize)
+            ace_flags = int(hdr.AceFlags)
+            if skip_inherited and (ace_flags & _INHERITED_ACE):
+                continue
+            if exclude_sids and int(hdr.AceType) in _STANDARD_SID_ACE_TYPES and ace_size >= 16:
+                ace_sid_ptr = ctypes.c_void_p(ace_addr + 8)
+                if self.advapi32.IsValidSid(ace_sid_ptr) and any(
+                    self.advapi32.EqualSid(ace_sid_ptr, ctypes.c_void_p(bsid)) for bsid in exclude_sids
+                ):
+                    continue
+            ace_bytes = bytearray(ctypes.string_at(ace_addr, ace_size))
+            if clear_inherited_flag:
+                ace_bytes[1] &= (~_INHERITED_ACE) & 0xFF
+            ace_buf = (ctypes.c_ubyte * ace_size).from_buffer(ace_bytes)
+            if not self.advapi32.AddAce(acl_buf, revision, _MAXDWORD, ace_buf, ace_size):
+                err = self.last_error()
+                raise OSError(err, f"AddAce({idx}) failed with Win32 error {err}")
+        return acl_buf
+
+    def protect_sensitive_path(self, path: str, *, exclude_sids: tuple[int, ...]) -> _ProtectedTarget:
+        """Break DACL inheritance on *path* and strip any AppContainer package SIDs.
+
+        Windows LowBox / AppContainer access checks ignore ``ACCESS_DENIED_ACE``
+        entries for the package SID and instead require a matching ``ALLOW`` ACE
+        for either the package SID or ``ALL [RESTRICTED] APPLICATION PACKAGES``.
+        Protecting sensitive targets before granting the package SID on the
+        workspace root ensures neither the target nor its descendants inherit
+        any AppContainer allow ACE while keeping host permissions intact.
+        """
+        orig_dacl = ctypes.c_void_p()
+        orig_sd = ctypes.c_void_p()
+        err = self.advapi32.GetNamedSecurityInfoW(
+            path,
+            _SE_FILE_OBJECT,
+            _DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            ctypes.byref(orig_dacl),
+            None,
+            ctypes.byref(orig_sd),
+        )
+        if err != 0:
+            raise OSError(err, f"GetNamedSecurityInfoW({path}) failed with Win32 error {err}")
+        try:
+            control = ctypes.c_uint16(0)
+            sd_rev = ctypes.c_uint32(0)
+            if not self.advapi32.GetSecurityDescriptorControl(
+                orig_sd, ctypes.byref(control), ctypes.byref(sd_rev)
+            ):
+                last_err = self.last_error()
+                raise OSError(last_err, f"GetSecurityDescriptorControl({path}) failed with Win32 error {last_err}")
+            was_protected = bool(control.value & _SE_DACL_PROTECTED)
+
+            restore_acl_buf = self._clone_acl(
+                orig_dacl,
+                skip_inherited=not was_protected,
+                clear_inherited_flag=False,
+            )
+            protected_acl_buf = self._clone_acl(
+                orig_dacl,
+                skip_inherited=False,
+                clear_inherited_flag=True,
+                exclude_sids=exclude_sids,
+            )
+            err = self.advapi32.SetNamedSecurityInfoW(
+                path,
+                _SE_FILE_OBJECT,
+                _DACL_SECURITY_INFORMATION | _PROTECTED_DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                protected_acl_buf,
+                None,
+            )
+            if err != 0:
+                raise OSError(err, f"SetNamedSecurityInfoW(protect {path}) failed with Win32 error {err}")
+            return _ProtectedTarget(
+                path=path,
+                was_protected=was_protected,
+                restore_acl_buf=restore_acl_buf,
+            )
+        finally:
+            if orig_sd.value:
+                self.kernel32.LocalFree(orig_sd)
+
+    def restore_protected_path(self, target: _ProtectedTarget) -> None:
+        """Restore the original DACL inheritance state of a protected target."""
+        if not os.path.exists(target.path):
+            return
+        sec_info = _DACL_SECURITY_INFORMATION | (
+            _PROTECTED_DACL_SECURITY_INFORMATION
+            if target.was_protected
+            else _UNPROTECTED_DACL_SECURITY_INFORMATION
+        )
+        err = self.advapi32.SetNamedSecurityInfoW(
+            target.path,
+            _SE_FILE_OBJECT,
+            sec_info,
+            None,
+            None,
+            target.restore_acl_buf,
+            None,
+        )
+        if err != 0:
+            raise OSError(err, f"SetNamedSecurityInfoW(restore {target.path}) failed with Win32 error {err}")
+
     def apply_acl(self, path: str, sid: int, *, mode: int, permissions: int, inherit: int) -> None:
         old_dacl = ctypes.c_void_p()
         sd = ctypes.c_void_p()
@@ -385,6 +620,7 @@ class _WindowsAppContainerProcess(SandboxProcess):
         profile_name: str,
         sid: int,
         acl_paths: list[str],
+        protected_targets: list[_ProtectedTarget],
         staging_dir: str,
         cap_buffers: list[Any],
     ) -> None:
@@ -395,6 +631,7 @@ class _WindowsAppContainerProcess(SandboxProcess):
         self._profile_name = profile_name
         self._sid: int | None = sid
         self._acl_paths = acl_paths
+        self._protected_targets = protected_targets
         self._staging_dir = staging_dir
         self._cap_buffers = cap_buffers
         self._returncode: int | None = None
@@ -481,6 +718,12 @@ class _WindowsAppContainerProcess(SandboxProcess):
                         )
                     except OSError:
                         pass
+            for target in reversed(self._protected_targets):
+                try:
+                    self._api.restore_protected_path(target)
+                except OSError:
+                    pass
+            self._protected_targets = []
             self._api.advapi32.FreeSid(self._sid)
             self._sid = None
         self._api.userenv.DeleteAppContainerProfile(self._profile_name)
@@ -575,6 +818,7 @@ class WindowsAppContainerBackend(SandboxBackend):
         os.makedirs(os.path.join(sbx_home, "AppData", "Roaming"), exist_ok=True)
 
         acl_paths: list[str] = []
+        protected_targets: list[_ProtectedTarget] = []
         cap_buffers: list[Any] = []
         h_read_noninherit = ctypes.c_void_p()
         h_write = ctypes.c_void_p()
@@ -584,7 +828,36 @@ class WindowsAppContainerBackend(SandboxBackend):
         attr_initialized = False
 
         try:
-            # 1. Grant scoped NTFS ACLs (never granting WRITE_DAC or WRITE_OWNER).
+            # 1. Break DACL inheritance on in-workspace sensitive targets BEFORE
+            #    granting the AppContainer SID on the workspace or writable dirs.
+            #    AppContainer access checks ignore ACCESS_DENIED_ACE entries for
+            #    package SIDs, so sensitive isolation must rely on the absence
+            #    of any ALLOW ACE for this SID and ALL [RESTRICTED] APPLICATION PACKAGES.
+            exclude_sid_ptrs: list[ctypes.c_void_p] = []
+            try:
+                for well_known_str in (_SID_ALL_APPLICATION_PACKAGES, _SID_ALL_RESTRICTED_APP_PACKAGES):
+                    exclude_sid_ptrs.append(api.string_to_sid(well_known_str))
+                exclude_sids = (sid, *(int(ptr.value or 0) for ptr in exclude_sid_ptrs if ptr.value))
+                seen_sensitive: set[str] = set()
+                for target in sensitive:
+                    if target.is_symlink:
+                        continue
+                    norm_path = os.path.normcase(target.path)
+                    if norm_path in seen_sensitive:
+                        continue
+                    seen_sensitive.add(norm_path)
+                    if not os.path.exists(target.path):
+                        continue
+                    protected_targets.append(
+                        api.protect_sensitive_path(target.path, exclude_sids=exclude_sids)
+                    )
+            finally:
+                for ptr in exclude_sid_ptrs:
+                    if ptr.value:
+                        api.kernel32.LocalFree(ptr)
+
+            # 2. Grant scoped NTFS ACLs (never granting FILE_DELETE_CHILD, WRITE_DAC,
+            #    or WRITE_OWNER). Protected sensitive targets will NOT inherit this SID.
             api.apply_acl(
                 staging_dir, sid,
                 mode=_GRANT_ACCESS,
@@ -631,30 +904,7 @@ class WindowsAppContainerBackend(SandboxBackend):
                 )
                 acl_paths.append(rw_path)
 
-            # 2. Apply explicit DENY_ACCESS ACEs on in-workspace sensitive targets.
-            for target in sensitive:
-                if target.is_symlink:
-                    continue
-                if not os.path.exists(target.path):
-                    continue
-                inherit = _SUB_CONTAINERS_AND_OBJECTS_INHERIT if target.is_dir else _NO_INHERITANCE
-                api.apply_acl(
-                    target.path, sid,
-                    mode=_DENY_ACCESS,
-                    permissions=_FILE_ALL_ACCESS,
-                    inherit=inherit,
-                )
-                acl_paths.append(target.path)
-
             # 3. Build SECURITY_CAPABILITIES (0 capabilities => kernel blocks all network).
-            def _last_err() -> int:
-                fn = getattr(ctypes, "get_last_error", None)
-                if callable(fn):
-                    val = fn()
-                    if isinstance(val, int):
-                        return val
-                return 0
-
             sec_caps = _SECURITY_CAPABILITIES()
             sec_caps.AppContainerSid = sid
             sec_caps.Reserved = 0
@@ -664,7 +914,7 @@ class WindowsAppContainerBackend(SandboxBackend):
                     buf = ctypes.create_string_buffer(68)
                     size = ctypes.c_uint32(68)
                     if not api.advapi32.CreateWellKnownSid(sid_type, None, buf, ctypes.byref(size)):
-                        raise OSError(_last_err(), "CreateWellKnownSid failed")
+                        raise OSError(api.last_error(), "CreateWellKnownSid failed")
                     cap_buffers.append(buf)
                     cap_list[idx].Sid = ctypes.addressof(buf)
                     cap_list[idx].Attributes = _SE_GROUP_ENABLED
@@ -683,14 +933,14 @@ class WindowsAppContainerBackend(SandboxBackend):
 
             h_read_raw = ctypes.c_void_p()
             if not api.kernel32.CreatePipe(ctypes.byref(h_read_raw), ctypes.byref(h_write), ctypes.byref(sa), 0):
-                raise OSError(_last_err(), "CreatePipe failed")
+                raise OSError(api.last_error(), "CreatePipe failed")
             try:
                 cur_proc = api.kernel32.GetCurrentProcess()
                 if not api.kernel32.DuplicateHandle(
                     cur_proc, h_read_raw, cur_proc, ctypes.byref(h_read_noninherit),
                     0, 0, _DUPLICATE_SAME_ACCESS,
                 ):
-                    raise OSError(_last_err(), "DuplicateHandle failed")
+                    raise OSError(api.last_error(), "DuplicateHandle failed")
             finally:
                 api.kernel32.CloseHandle(h_read_raw)
 
@@ -699,7 +949,7 @@ class WindowsAppContainerBackend(SandboxBackend):
                 ctypes.byref(sa), _OPEN_EXISTING, 0, None,
             )
             if not h_nul_val or h_nul_val == ctypes.c_void_p(-1).value:
-                raise OSError(_last_err(), "CreateFileW(NUL) failed")
+                raise OSError(api.last_error(), "CreateFileW(NUL) failed")
             h_nul = ctypes.c_void_p(h_nul_val)
 
             # 5. Prepare PROC_THREAD_ATTRIBUTE_LIST with security capabilities + handle list.
@@ -707,21 +957,21 @@ class WindowsAppContainerBackend(SandboxBackend):
             api.kernel32.InitializeProcThreadAttributeList(None, 2, 0, ctypes.byref(attr_size))
             attr_buf = ctypes.create_string_buffer(attr_size.value)
             if not api.kernel32.InitializeProcThreadAttributeList(attr_buf, 2, 0, ctypes.byref(attr_size)):
-                raise OSError(_last_err(), "InitializeProcThreadAttributeList failed")
+                raise OSError(api.last_error(), "InitializeProcThreadAttributeList failed")
             attr_initialized = True
 
             if not api.kernel32.UpdateProcThreadAttribute(
                 attr_buf, 0, _PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
                 ctypes.byref(sec_caps), ctypes.sizeof(sec_caps), None, None,
             ):
-                raise OSError(_last_err(), "UpdateProcThreadAttribute(SECURITY_CAPABILITIES) failed")
+                raise OSError(api.last_error(), "UpdateProcThreadAttribute(SECURITY_CAPABILITIES) failed")
 
             handle_array = (ctypes.c_void_p * 2)(h_nul.value, h_write.value)
             if not api.kernel32.UpdateProcThreadAttribute(
                 attr_buf, 0, _PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                 handle_array, ctypes.sizeof(handle_array), None, None,
             ):
-                raise OSError(_last_err(), "UpdateProcThreadAttribute(HANDLE_LIST) failed")
+                raise OSError(api.last_error(), "UpdateProcThreadAttribute(HANDLE_LIST) failed")
 
             # 6. Build curated environment & cmd.exe /d /s /c command line.
             extra_path_dirs = [
@@ -770,14 +1020,14 @@ class WindowsAppContainerBackend(SandboxBackend):
                 ctypes.byref(si),
                 ctypes.byref(pi),
             ):
-                err = _last_err()
+                err = api.last_error()
                 raise OSError(err, f"CreateProcessW(AppContainer) failed with Win32 error {err}")
 
             # 7. Bind child to a Job Object with KILL_ON_JOB_CLOSE before resuming.
             try:
                 job_val = api.kernel32.CreateJobObjectW(None, None)
                 if not job_val:
-                    raise OSError(_last_err(), "CreateJobObjectW failed")
+                    raise OSError(api.last_error(), "CreateJobObjectW failed")
                 h_job = ctypes.c_void_p(job_val)
                 limits = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
                 limits.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -785,11 +1035,11 @@ class WindowsAppContainerBackend(SandboxBackend):
                     h_job, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
                     ctypes.byref(limits), ctypes.sizeof(limits),
                 ):
-                    raise OSError(_last_err(), "SetInformationJobObject failed")
+                    raise OSError(api.last_error(), "SetInformationJobObject failed")
                 if not api.kernel32.AssignProcessToJobObject(h_job, pi.hProcess):
-                    raise OSError(_last_err(), "AssignProcessToJobObject failed")
+                    raise OSError(api.last_error(), "AssignProcessToJobObject failed")
                 if api.kernel32.ResumeThread(pi.hThread) == 0xFFFFFFFF:
-                    raise OSError(_last_err(), "ResumeThread failed")
+                    raise OSError(api.last_error(), "ResumeThread failed")
             except Exception:
                 if h_job.value:
                     api.kernel32.TerminateJobObject(h_job, 1)
@@ -814,19 +1064,20 @@ class WindowsAppContainerBackend(SandboxBackend):
                 profile_name=profile_name,
                 sid=sid,
                 acl_paths=acl_paths,
+                protected_targets=protected_targets,
                 staging_dir=staging_dir,
                 cap_buffers=cap_buffers,
             )
         except SandboxExecutionError:
             self._rollback_init(
                 api, attr_initialized, attr_buf, h_write, h_nul, h_read_noninherit, h_job,
-                sid, acl_paths, profile_name, staging_dir,
+                sid, acl_paths, protected_targets, profile_name, staging_dir,
             )
             raise
         except Exception as exc:
             self._rollback_init(
                 api, attr_initialized, attr_buf, h_write, h_nul, h_read_noninherit, h_job,
-                sid, acl_paths, profile_name, staging_dir,
+                sid, acl_paths, protected_targets, profile_name, staging_dir,
             )
             raise SandboxExecutionError(
                 "SANDBOX_INIT_FAILED",
@@ -845,6 +1096,7 @@ class WindowsAppContainerBackend(SandboxBackend):
         h_job: ctypes.c_void_p,
         sid: int,
         acl_paths: list[str],
+        protected_targets: list[_ProtectedTarget],
         profile_name: str,
         staging_dir: str,
     ) -> None:
@@ -859,6 +1111,11 @@ class WindowsAppContainerBackend(SandboxBackend):
                     api.apply_acl(path, sid, mode=_REVOKE_ACCESS, permissions=0, inherit=_NO_INHERITANCE)
                 except OSError:
                     pass
+        for target in reversed(protected_targets):
+            try:
+                api.restore_protected_path(target)
+            except OSError:
+                pass
         api.advapi32.FreeSid(sid)
         api.userenv.DeleteAppContainerProfile(profile_name)
         shutil.rmtree(staging_dir, ignore_errors=True)

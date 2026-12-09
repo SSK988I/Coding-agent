@@ -61,8 +61,8 @@ When enabled, every supported backend enforces:
   at the OS kernel layer and inherited by all descendant processes.
 - **Low-privilege identity**: Non-root unprivileged UID `65534` with zero
   capabilities and `PR_SET_NO_NEW_PRIVS` (Linux), unprivileged Seatbelt child
-  (macOS), Low Integrity ephemeral AppContainer SID without `WRITE_DAC` /
-  `WRITE_OWNER` (Windows), or `--user` + `--cap-drop=ALL` +
+  (macOS), Low Integrity ephemeral AppContainer SID without `FILE_DELETE_CHILD`
+  / `WRITE_DAC` / `WRITE_OWNER` (Windows), or `--user` + `--cap-drop=ALL` +
   `no-new-privileges` (Docker).
 - **Curated allowlist environment**: Host environment variables are never copied
   into the sandbox. API keys, tokens, SSH agent sockets, cloud credentials, and
@@ -89,7 +89,7 @@ When enabled, every supported backend enforces:
 | Platform | Default Backend Priority | Dependencies | Notes |
 | --- | --- | --- | --- |
 | **Linux / WSL2** | `linux-bwrap` -> `linux-namespace` -> `docker` | `bubblewrap` (`bwrap`) recommended on Ubuntu 24.04+ (ships AppArmor profile); otherwise standard `util-linux` `unshare` (when unprivileged user namespaces are allowed) or Docker daemon. | Uses mount + user + net + pid + ipc namespaces, `pivot_root`, `0o000` sensitive-path over-mounts, UID `65534`, zero capabilities, `NO_NEW_PRIVS`. |
-| **Windows 10/11 & Server 2022+** | `windows-appcontainer` -> `docker` | Built-in Win32 AppContainer (`userenv.dll`, `advapi32.dll`, `kernel32.dll`). No admin rights or external binaries required. | Runs native `cmd.exe /d /s /c` in an ephemeral Low Integrity AppContainer with scoped NTFS DACLs, explicit `DENY_ACCESS` on sensitive paths, zero network capabilities when restricted, and Job Object cleanup. |
+| **Windows 10/11 & Server 2022+** | `windows-appcontainer` -> `docker` | Built-in Win32 AppContainer (`userenv.dll`, `advapi32.dll`, `kernel32.dll`). No admin rights or external binaries required. | Runs native `cmd.exe /d /s /c` in an ephemeral Low Integrity AppContainer with scoped NTFS DACLs, protected DACL inheritance breaks on sensitive paths (excluding the package SID and `ALL [RESTRICTED] APPLICATION PACKAGES`, restored on cleanup), zero network capabilities when restricted, and Job Object cleanup. |
 | **macOS** | `macos-seatbelt` -> `docker` | Built-in `/usr/bin/sandbox-exec`. No external binaries required. | Uses SBPL `(deny default)` profile with `(deny network*)` and late-bound `(deny file-read* file-write* ...)` on sensitive paths; kernel resolves symlinks before matching. |
 | **Cross-platform OCI** | `docker` | Reachable Docker daemon + local/configured image (`sandbox_docker_image`). | `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--pids-limit=256`, `--network=none` (when restricted). |
 | **Other platforms** | Fail closed (`SANDBOX_UNSUPPORTED_PLATFORM`) | N/A | Blocks execution with explicit diagnostic message. |

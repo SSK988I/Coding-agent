@@ -58,10 +58,12 @@ primitives enforced by the kernel around the shell process tree.
      -> `docker`.
    - **Windows**: `windows-appcontainer` (Win32 AppContainer via `userenv.dll` /
      `advapi32.dll` / `kernel32.dll`, Low Integrity + ephemeral AppContainer SID,
-     zero network capabilities by default, scoped NTFS DACLs without `WRITE_DAC`
-     or `WRITE_OWNER`, explicit `DENY_ACCESS` ACEs on in-workspace sensitive
-     targets, `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, Job Object process-tree
-     termination, and `cmd.exe /d /s /c`) -> `docker`.
+     zero network capabilities by default, scoped NTFS DACLs without
+     `FILE_DELETE_CHILD` / `WRITE_DAC` / `WRITE_OWNER`, protected DACL
+     inheritance breaks on in-workspace sensitive targets excluding the package
+     SID and `ALL [RESTRICTED] APPLICATION PACKAGES` with cleanup restoration,
+     `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, Job Object process-tree termination,
+     and `cmd.exe /d /s /c`) -> `docker`.
 
 5. **Curated allowlist environment & sensitive-path masking**:
    Sandboxed commands never inherit the host environment. Only minimal runtime
