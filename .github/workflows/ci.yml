@@ -23,11 +23,16 @@ jobs:
           enable-cache: true
       - name: 安装工作区依赖
         run: uv sync --locked
+      - name: 安装 Linux Sandbox 运行时（bubblewrap）
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
       - name: 代码规范检查
         run: uv run ruff check .
       - name: 发布关键路径类型检查
         run: uv run pyright --project pyrightconfig.release.json
       - name: 运行测试
+        env:
+          CODING_AGENT_REQUIRE_OS_SANDBOX_TESTS: "1"
         run: uv run pytest -q
       - name: CLI 冒烟测试
         run: uv run coding-agent --help

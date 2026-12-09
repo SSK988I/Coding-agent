@@ -61,6 +61,7 @@ from agent_core import (
     WriteTool,
 )
 from agent_core.prompts import build_system_prompt
+from agent_core.sandbox import SandboxStatus, ShellSandboxPolicy, probe_sandbox_status
 from agent_core.tools.edit import uses_builtin_edit_execution
 from agent_core.types import AgentContext, AgentToolResult
 from agent_core.session.edit_calls import branch_edits
@@ -143,6 +144,7 @@ class AgentSessionConfig:
     #: Hosts can authorize server-side search before it is exposed to a Provider.
     before_native_web_search: Any = None
     permission_mode: PermissionMode | None = None
+    sandbox_policy: ShellSandboxPolicy | None = None
     retry_policy: RetryPolicy = field(default_factory=RetryPolicy)
     settings_manager: Any = None
     theme_name: str = "dark"
@@ -198,12 +200,18 @@ class _TokenStats:
 
 # ─── Built-in tool factory ────────────────────────────────────────────────
 
-def _create_default_tools(cwd: str, shell_kind: str = "bash", platform: str = "") -> list[AgentTool]:
+def _create_default_tools(
+    cwd: str,
+    shell_kind: str = "bash",
+    platform: str = "",
+    *,
+    sandbox_policy: ShellSandboxPolicy | None = None,
+) -> list[AgentTool]:
     """Create the standard development and structured-observation tools.
 
     Returns ``AgentTool`` instances directly without additional wrappers.
     """
-    bash_tool = BashTool(cwd=cwd)
+    bash_tool = BashTool(cwd=cwd, sandbox_policy=sandbox_policy)
     return cast(list[AgentTool], [
         ReadTool(cwd=cwd),
         ViewImageTool(cwd=cwd),
@@ -284,6 +292,7 @@ class AgentSession:
         self._model = config.model
 
         # ── Tools ─────────────────────────────────────────────────────────
+        self._sandbox_policy: ShellSandboxPolicy = config.sandbox_policy or ShellSandboxPolicy()
         if config.tools is not None:
             raw_tools = list(config.tools)
         elif config.no_builtin_tools:
@@ -293,6 +302,7 @@ class AgentSession:
                 config.cwd,
                 shell_kind=getattr(config, "shell_kind", "bash"),
                 platform=getattr(config, "platform", ""),
+                sandbox_policy=self._sandbox_policy,
             )
         self._web_search_backend = None
         if config.web_search_enabled and not config.no_tools and not config.no_builtin_tools:
@@ -318,6 +328,8 @@ class AgentSession:
             BashTool | None,
             next((tool for tool in self._development_tools if tool.name == "bash"), None),
         )
+        if config.sandbox_policy is not None and isinstance(self._bash_tool, BashTool):
+            self._bash_tool.sandbox_policy = self._sandbox_policy
 
         # ── Session persistence ──────────────────────────────────────────
         if config.session_manager is not None:
@@ -497,6 +509,52 @@ class AgentSession:
             manager.save(settings)
         self._config.permission_mode = mode
         self._emit_event({"type": "permission_mode_changed", "mode": mode})
+
+    @property
+    def sandbox_policy(self) -> ShellSandboxPolicy:
+        return self._sandbox_policy
+
+    def sandbox_status(self, *, refresh: bool = False) -> SandboxStatus:
+        """Return authoritative OS shell sandbox status for this session."""
+        default_kind = (
+            self._bash_tool.shell_config.shell_kind
+            if isinstance(self._bash_tool, BashTool)
+            else "bash"
+        )
+        return probe_sandbox_status(
+            self._sandbox_policy,
+            default_shell_kind=default_kind,
+            refresh=refresh,
+        )
+
+    def set_sandbox_policy(self, policy: ShellSandboxPolicy, *, persist: bool = True) -> SandboxStatus:
+        """Update the active OS shell sandbox policy when the session is idle."""
+        if self._is_processing or self.state.is_streaming or self.is_compacting or self._active_plan_run_id is not None:
+            raise PlanModeError("RUN_IN_PROGRESS", "请先停止当前任务或压缩，再调整 Shell 沙箱设置")
+        if self.subagents.has_active:
+            raise PlanModeError("SUBAGENT_RUNNING", "请先停止子代理，再调整 Shell 沙箱设置")
+        if persist:
+            from coding_agent.core.settings import SettingsManager
+            manager = self._config.settings_manager or SettingsManager()
+            settings = replace(
+                manager.load(),
+                sandbox_enabled=policy.enabled,
+                sandbox_filesystem_mode=policy.filesystem_mode,
+                sandbox_network_mode=policy.network_mode,
+                sandbox_backend=policy.backend,
+                sandbox_docker_image=policy.docker_image,
+            )
+            manager.save(settings)
+        self._sandbox_policy = policy
+        self._config.sandbox_policy = policy
+        if isinstance(self._bash_tool, BashTool):
+            self._bash_tool.sandbox_policy = policy
+        self._system_prompt = self._build_effective_system_prompt()
+        if hasattr(self, "_agent"):
+            self._agent.state.system_prompt = self._system_prompt
+        status = self.sandbox_status()
+        self._emit_event({"type": "sandbox_changed", "sandbox": status.to_payload()})
+        return status
 
     @property
     def turn_index(self) -> int:
@@ -728,6 +786,27 @@ class AgentSession:
                     f"{revision.markdown}\n"
                     "</handed_off_plan_for_review>\n"
                 )
+        if self._sandbox_policy.enabled:
+            fs_desc = (
+                "workspace is read-only (writes allowed only in isolated temp dir and explicitly configured writable paths)"
+                if self._sandbox_policy.filesystem_mode == "read_only"
+                else "writes allowed inside workspace and isolated temp dir"
+            )
+            net_desc = (
+                "outbound network access is disabled by the OS"
+                if self._sandbox_policy.network_mode == "restricted"
+                else "outbound network access is allowed"
+            )
+            prompt = (
+                f"{prompt.rstrip()}\n\n"
+                "<shell_sandbox>\n"
+                "OS-level shell sandboxing is active for bash tool commands and all child processes.\n"
+                f"- Filesystem: {fs_desc}. Paths outside the workspace, external symlinks, host user directories, "
+                "and sensitive paths (.git, .ssh, .aws, .gnupg, .env*) are inaccessible.\n"
+                f"- Network: {net_desc}.\n"
+                "- Environment: curated allowlist only; host credentials are not passed.\n"
+                "</shell_sandbox>\n"
+            )
         return prompt
 
     def _refresh_collaboration_runtime(self) -> None:
@@ -1977,6 +2056,8 @@ class AgentSession:
             raw = await self._bash_tool.run_raw(command, timeout=60)
         except Exception as e:
             return {"error": f"Failed to run command: {e}"}
+        if getattr(raw, "error_code", None):
+            return {"error": raw.output, "code": raw.error_code}
 
         from coding_agent.core.messages import BashExecutionMessage
         # Unix timestamp in milliseconds.

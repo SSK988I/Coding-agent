@@ -476,6 +476,22 @@ function ShellToolRenderer({ tool, cwd, outputLimit }: ToolRendererProps) {
   const [expanded, setExpanded] = useState(true);
   const [showFullOutput, setShowFullOutput] = useState(false);
   const visibleOutput = showFullOutput ? rawOutput : preview.text;
+  const sandboxDetails = isRecord(tool.result) && isRecord(tool.result.details) && isRecord(tool.result.details.sandbox)
+    ? tool.result.details.sandbox
+    : undefined;
+  const sandboxLabel = useMemo(() => {
+    if (!sandboxDetails || sandboxDetails.enabled !== true) return null;
+    const backend = typeof sandboxDetails.backend === "string" && sandboxDetails.backend ? sandboxDetails.backend : null;
+    if (sandboxDetails.enforced === false) {
+      const code = typeof sandboxDetails.errorCode === "string" && sandboxDetails.errorCode
+        ? sandboxDetails.errorCode
+        : "UNAVAILABLE";
+      return `已阻止（${code}）`;
+    }
+    const fsLabel = sandboxDetails.filesystemMode === "read_only" ? "只读" : "工作区可写";
+    const netLabel = sandboxDetails.networkMode === "allowed" ? "允许联网" : "断网";
+    return `${backend ? `${backend} · ` : ""}${fsLabel} · ${netLabel}`;
+  }, [sandboxDetails]);
 
   return (
     <div className="tool-card-view__body tool-card-view__shell">
@@ -488,6 +504,12 @@ function ShellToolRenderer({ tool, cwd, outputLimit }: ToolRendererProps) {
           <dt>工作目录</dt>
           <dd title={workingDirectory}>{workingDirectory}</dd>
         </div>
+        {sandboxLabel && (
+          <div data-testid="shell-sandbox-meta">
+            <dt>沙箱</dt>
+            <dd title={sandboxLabel}>{sandboxLabel}</dd>
+          </div>
+        )}
       </dl>
 
       <div className="tool-card-view__output-header">

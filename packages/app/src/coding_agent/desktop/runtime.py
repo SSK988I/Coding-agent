@@ -10,6 +10,13 @@ from typing import Any, Awaitable, Callable, cast
 import uuid
 
 from agent_core import BeforeToolCallContext, BeforeToolCallResult, SessionManager
+from agent_core.sandbox import (
+    SandboxExecutionError,
+    normalize_sandbox_backend,
+    normalize_sandbox_filesystem_mode,
+    normalize_sandbox_network_mode,
+    validate_extra_paths,
+)
 from agent_core.session.ids import is_valid_session_id
 from agent_core.session.types import SessionMessageEntry
 from agent_llm import ImageContent, TextContent, ThinkingLevel, UserMessage, create_models
@@ -24,7 +31,7 @@ from coding_agent.core.credentials import CredentialStore
 from coding_agent.core.providers import _all_providers, get_configured_models, normalize_model_id
 from coding_agent.core.retry import RetryPolicy
 from coding_agent.core.plan_mode import PlanModeError
-from coding_agent.core.settings import SettingsManager
+from coding_agent.core.settings import SettingsManager, sandbox_policy_from_settings
 from coding_agent.core.slash_commands import get_active_commands
 from coding_agent.core.subagents import SubagentError
 from coding_agent.desktop.protocol import PROTOCOL_VERSION, RpcError, to_jsonable
@@ -181,6 +188,8 @@ class DesktopRuntime:
             "memory.setAutoExtract": self._memory_set_auto_extract,
             "webSearch.status": self._web_search_status,
             "webSearch.setEnabled": self._web_search_set_enabled,
+            "sandbox.status": self._sandbox_status,
+            "sandbox.setConfig": self._sandbox_set_config,
             "session.compact": self._session_compact,
             "subagent.spawn": self._subagent_spawn,
             "subagent.list": self._subagent_list,
@@ -201,7 +210,7 @@ class DesktopRuntime:
         del params
         return {
             "protocolVersion": PROTOCOL_VERSION, "status": "ready",
-            "capabilities": ["plan_mode_v1", "memory_v1", "memory_v2", "web_search_v1", "context_pivot_v1", "readonly_subagents_v1", "desktop_permissions_v1"],
+            "capabilities": ["plan_mode_v1", "memory_v1", "memory_v2", "web_search_v1", "context_pivot_v1", "readonly_subagents_v1", "desktop_permissions_v1", "shell_sandbox_v1"],
         }
 
     async def _workspace_open(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -311,6 +320,7 @@ class DesktopRuntime:
             web_search_backend_name=settings.web_search_backend,
             web_search_max_results=settings.web_search_max_results,
             web_search_timeout_seconds=settings.web_search_timeout_seconds,
+            sandbox_policy=sandbox_policy_from_settings(settings),
         )
         self._workspace = workspace
         self._session = AgentSession(config)
@@ -544,6 +554,7 @@ class DesktopRuntime:
             "subagents": self._subagent_payload(session),
             "permissionMode": self._permission_mode,
             "webSearch": self._web_search_payload(session),
+            "sandbox": self._sandbox_payload(session),
             **self._turn_changes_payload(session),
         }
 
@@ -1331,6 +1342,129 @@ class DesktopRuntime:
         self._publish("webSearch.changed", payload)
         return payload
 
+    def _sandbox_payload(self, session: Any) -> dict[str, Any]:
+        status_fn = getattr(session, "sandbox_status", None)
+        if callable(status_fn):
+            status = status_fn()
+            to_payload = getattr(status, "to_payload", None)
+            if callable(to_payload):
+                return cast(dict[str, Any], to_payload())
+        import sys as _sys
+
+        return {
+            "enabled": False,
+            "active": False,
+            "available": False,
+            "backend": None,
+            "requestedBackend": "auto",
+            "filesystemMode": "workspace_write",
+            "networkMode": "restricted",
+            "writablePaths": [],
+            "platform": _sys.platform,
+            "shellKind": "unknown",
+            "reason": None,
+            "errorCode": None,
+        }
+
+    async def _sandbox_status(self, params: dict[str, Any]) -> dict[str, Any]:
+        del params
+        session = self._require_session()
+        return {
+            "sessionId": session.session_manager.header.id,
+            "sandbox": self._sandbox_payload(session),
+        }
+
+    async def _sandbox_set_config(self, params: dict[str, Any]) -> dict[str, Any]:
+        session = self._require_session()
+        self._ensure_no_active_run("请先停止当前任务，再调整 Shell 沙箱设置")
+        if self._side_conversations is not None and any(
+            live.status == "running" for live in self._side_conversations.records.values()
+        ):
+            raise RpcError("SIDE_CHAT_RUNNING", "请先停止侧边对话，再调整 Shell 沙箱设置")
+        if session.subagents.has_active:
+            raise RpcError("SUBAGENT_RUNNING", "请先停止子代理，再调整 Shell 沙箱设置")
+
+        current = session.sandbox_policy
+        enabled = current.enabled
+        filesystem_mode = current.filesystem_mode
+        network_mode = current.network_mode
+        writable_paths = current.writable_paths
+        backend = current.backend
+        docker_image = current.docker_image
+
+        if "enabled" in params:
+            raw_enabled = params["enabled"]
+            if not isinstance(raw_enabled, bool):
+                raise RpcError("INVALID_PARAMS", "enabled 必须是布尔值")
+            enabled = raw_enabled
+        if "filesystemMode" in params:
+            raw_fs = params["filesystemMode"]
+            if not isinstance(raw_fs, str):
+                raise RpcError("INVALID_PARAMS", "filesystemMode 必须是字符串")
+            try:
+                filesystem_mode = normalize_sandbox_filesystem_mode(raw_fs)
+            except ValueError as exc:
+                raise RpcError("INVALID_PARAMS", str(exc)) from exc
+        if "networkMode" in params:
+            raw_net = params["networkMode"]
+            if not isinstance(raw_net, str):
+                raise RpcError("INVALID_PARAMS", "networkMode 必须是字符串")
+            try:
+                network_mode = normalize_sandbox_network_mode(raw_net)
+            except ValueError as exc:
+                raise RpcError("INVALID_PARAMS", str(exc)) from exc
+        if "writablePaths" in params:
+            raw_paths = params["writablePaths"]
+            if not isinstance(raw_paths, list) or not all(isinstance(p, str) for p in raw_paths):
+                raise RpcError("INVALID_PARAMS", "writablePaths 必须是字符串数组")
+            writable_paths = tuple(p.strip() for p in raw_paths if p.strip())
+        if "backend" in params:
+            raw_backend = params["backend"]
+            if not isinstance(raw_backend, str):
+                raise RpcError("INVALID_PARAMS", "backend 必须是字符串")
+            try:
+                backend = normalize_sandbox_backend(raw_backend)
+            except ValueError as exc:
+                raise RpcError("INVALID_PARAMS", str(exc)) from exc
+        if "dockerImage" in params:
+            raw_image = params["dockerImage"]
+            if raw_image is not None and not isinstance(raw_image, str):
+                raise RpcError("INVALID_PARAMS", "dockerImage 必须是字符串或 null")
+            docker_image = raw_image.strip() or None if isinstance(raw_image, str) else None
+
+        updated = replace(
+            current,
+            enabled=enabled,
+            filesystem_mode=filesystem_mode,
+            network_mode=network_mode,
+            writable_paths=writable_paths,
+            backend=backend,
+            docker_image=docker_image,
+        )
+        if updated.writable_paths:
+            try:
+                validate_extra_paths(
+                    str(self._require_workspace()),
+                    updated.writable_paths,
+                    writable=True,
+                )
+            except SandboxExecutionError as exc:
+                raise RpcError("INVALID_PARAMS", str(exc)) from exc
+
+        try:
+            status = session.set_sandbox_policy(updated, persist=True)
+        except PlanModeError as exc:
+            raise RpcError(exc.code, str(exc)) from exc
+        except (OSError, ValueError) as exc:
+            raise RpcError("SANDBOX_SETTINGS_FAILED", str(exc)) from exc
+
+        payload = {
+            "sessionId": session.session_manager.header.id,
+            "sandbox": status.to_payload(),
+        }
+        self._publish("sandbox.changed", payload)
+        return payload
+
     async def _dispose_command(self, params: dict[str, Any]) -> dict[str, Any]:
         del params
         await self.dispose()
@@ -1391,6 +1525,8 @@ class DesktopRuntime:
 
     def _on_session_event(self, event: dict[str, Any]) -> None:
         event_type = str(event.get("type", "agent.event"))
+        if event_type == "sandbox_changed":
+            return
         if event_type == "memory_queue_changed":
             payload = {
                 "pendingCount": event.get("pending_count", 0),
@@ -1466,6 +1602,7 @@ class DesktopRuntime:
             "memory": memory,
             "subagents": self._subagent_payload(session),
             "webSearch": self._web_search_payload(session),
+            "sandbox": self._sandbox_payload(session),
             "permissionMode": self._permission_mode,
             "stats": to_jsonable(session.get_stats()),
             **self._turn_changes_payload(session),

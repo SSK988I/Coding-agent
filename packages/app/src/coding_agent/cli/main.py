@@ -495,6 +495,33 @@ def main(argv: list[str] | None = None) -> int:
     skills = _load_skills_for_run(args, cwd, agent_dir)
     prompt_templates = _load_prompt_templates_for_run(args, cwd, agent_dir)
 
+    from agent_core.sandbox import ShellSandboxPolicy
+    from coding_agent.core.settings import sandbox_policy_from_settings
+
+    base_sandbox = sandbox_policy_from_settings(settings)
+    sandbox_override_supplied = any(
+        val is not None
+        for val in (
+            args.sandbox_mode,
+            args.sandbox_network,
+            args.sandbox_writable_paths,
+            args.sandbox_backend,
+        )
+    )
+    sandbox_policy = ShellSandboxPolicy(
+        enabled=(
+            args.sandbox
+            if args.sandbox is not None
+            else (True if sandbox_override_supplied else base_sandbox.enabled)
+        ),
+        filesystem_mode=cast(Any, args.sandbox_mode or base_sandbox.filesystem_mode),
+        network_mode=cast(Any, args.sandbox_network or base_sandbox.network_mode),
+        writable_paths=tuple(args.sandbox_writable_paths or base_sandbox.writable_paths),
+        read_only_paths=base_sandbox.read_only_paths,
+        backend=cast(Any, args.sandbox_backend or base_sandbox.backend),
+        docker_image=base_sandbox.docker_image,
+    )
+
     config = AgentSessionConfig(
         model=model,
         cwd=cwd,
@@ -519,6 +546,7 @@ def main(argv: list[str] | None = None) -> int:
         collaboration_mode=cast(Any, args.agent_mode or "default"),
         question_behavior="interactive" if app_mode == "interactive" else "deferred",
         permission_mode=cast(Any, args.permission_mode or (settings.tui_permission_mode if app_mode == "interactive" else None)),
+        sandbox_policy=sandbox_policy,
         memory_configured=True,
         memory_enabled=settings.memory_enabled,
         memory_auto_extract=settings.memory_auto_extract,

@@ -41,6 +41,7 @@ export interface WorkspacePayload {
   memory: MemoryStatePayload;
   subagents?: SubagentTaskPayload[];
   webSearch?: WebSearchStatePayload;
+  sandbox?: SandboxStatusPayload;
   stats?: SessionStats;
 }
 
@@ -194,6 +195,7 @@ export interface SessionSnapshotPayload {
   archived?: boolean;
   permissionMode?: PermissionMode;
   webSearch?: WebSearchStatePayload;
+  sandbox?: SandboxStatusPayload;
   sessionId: string;
   messages: AgentMessage[];
   stats: SessionStats;
@@ -207,6 +209,45 @@ export type PermissionMode = "ask" | "auto" | "full_access";
 export interface PermissionModePayload {
   sessionId: string;
   permissionMode: PermissionMode;
+}
+
+export type SandboxFilesystemMode = "workspace_write" | "read_only";
+export type SandboxNetworkMode = "restricted" | "allowed";
+export type SandboxBackendName =
+  | "auto"
+  | "linux-bwrap"
+  | "linux-namespace"
+  | "macos-seatbelt"
+  | "windows-appcontainer"
+  | "docker";
+
+export interface SandboxStatusPayload {
+  enabled: boolean;
+  active: boolean;
+  available: boolean;
+  backend: string | null;
+  requestedBackend: SandboxBackendName;
+  filesystemMode: SandboxFilesystemMode;
+  networkMode: SandboxNetworkMode;
+  writablePaths: string[];
+  platform: string;
+  shellKind: string;
+  reason: string | null;
+  errorCode: string | null;
+}
+
+export interface SandboxChangedPayload {
+  sessionId: string;
+  sandbox: SandboxStatusPayload;
+}
+
+export interface SandboxConfigPatch {
+  enabled?: boolean;
+  filesystemMode?: SandboxFilesystemMode;
+  networkMode?: SandboxNetworkMode;
+  writablePaths?: string[];
+  backend?: SandboxBackendName;
+  dockerImage?: string | null;
 }
 
 export interface AgentMessage {
