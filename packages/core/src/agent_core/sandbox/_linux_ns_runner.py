@@ -81,8 +81,12 @@ def _mount(libc: ctypes.CDLL, src: str | None, tgt: str, fstype: str | None, fla
 
 
 def _remount_ro(libc: ctypes.CDLL, target: str) -> None:
-    st = os.statvfs(target)
-    preserved = st.f_flag & LOCKABLE_MOUNT_FLAGS
+    statvfs_fn = getattr(os, "statvfs", None)
+    if not callable(statvfs_fn):
+        raise OSError("os.statvfs is unavailable on this platform")
+    st = statvfs_fn(target)
+    f_flag = getattr(st, "f_flag", 0)
+    preserved = int(f_flag) & LOCKABLE_MOUNT_FLAGS
     _mount(libc, None, target, None, MS_BIND | MS_REMOUNT | MS_RDONLY | preserved)
 
 

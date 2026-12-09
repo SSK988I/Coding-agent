@@ -80,8 +80,10 @@ def build_docker_args(
         "--pids-limit=256",
         "--tmpfs", "/tmp:rw,nosuid,nodev,size=256m",
     ]
-    if hasattr(os, "getuid") and hasattr(os, "getgid"):
-        args.extend(["--user", f"{os.getuid()}:{os.getgid()}"])
+    getuid_fn = getattr(os, "getuid", None)
+    getgid_fn = getattr(os, "getgid", None)
+    if callable(getuid_fn) and callable(getgid_fn):
+        args.extend(["--user", f"{getuid_fn()}:{getgid_fn()}"])
     if policy.network_mode == "restricted":
         args.append("--network=none")
 
