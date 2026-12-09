@@ -6,6 +6,8 @@ import type {
   PlanRevisionPayload,
   PlanStatePayload,
   RuntimeEvent,
+  SandboxChangedPayload,
+  SandboxConfigPatch,
   SessionInfo,
   SessionSnapshotPayload,
   SessionStats,
@@ -249,6 +251,7 @@ export function useDesktopSession() {
   const [collapsedToolGroups, setCollapsedToolGroups] = useState<ReadonlySet<string>>(() => new Set());
   const autoExpandedErrorGroupsRef = useRef<Set<string>>(new Set());
   const [pendingPermissionChange, setPendingPermissionChange] = useState(false);
+  const [pendingSandboxChange, setPendingSandboxChange] = useState(false);
   const [networkApproval, setNetworkApproval] = useState<{ approvalId: string; message: string } | null>(null);
   const [pendingNetworkDecision, setPendingNetworkDecision] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -481,6 +484,7 @@ export function useDesktopSession() {
         turnChanges: snapshot.turnChanges,
         permissionMode: snapshot.permissionMode ?? current.permissionMode,
         webSearch: snapshot.webSearch,
+        sandbox: snapshot.sandbox ?? current.sandbox,
         stats: snapshot.stats,
       };
     });
@@ -555,6 +559,29 @@ export function useDesktopSession() {
       }
     } finally {
       setPendingPermissionChange(false);
+    }
+  };
+
+  const changeSandboxConfig = async (patch: SandboxConfigPatch) => {
+    if (!workspace) return;
+    const sessionId = workspace.sessionId;
+    setPendingSandboxChange(true);
+    setError(null);
+    try {
+      const payload = await window.agent.request<SandboxChangedPayload>(
+        "sandbox.setConfig",
+        patch as Record<string, unknown>,
+      );
+      if (workspaceSessionIdRef.current === sessionId && payload.sessionId === sessionId) {
+        setWorkspace((current) => current ? { ...current, sandbox: payload.sandbox } : current);
+      }
+    } catch (reason) {
+      if (workspaceSessionIdRef.current === sessionId) {
+        setError(reason instanceof Error ? reason.message : String(reason));
+        await refreshSessionSnapshot().catch(() => undefined);
+      }
+    } finally {
+      setPendingSandboxChange(false);
     }
   };
 
@@ -839,6 +866,12 @@ export function useDesktopSession() {
       const state = payload as unknown as PermissionModePayload;
       if (state.sessionId === workspaceSessionIdRef.current) {
         setWorkspace((current) => current ? { ...current, permissionMode: state.permissionMode } : current);
+      }
+    }
+    if (type === "sandbox.changed") {
+      const state = payload as unknown as SandboxChangedPayload;
+      if (state.sessionId === workspaceSessionIdRef.current && state.sandbox) {
+        setWorkspace((current) => current ? { ...current, sandbox: state.sandbox } : current);
       }
     }
     if (type === "permission.networkRequested" && typeof payload.approvalId === "string") {
@@ -1991,6 +2024,7 @@ export function useDesktopSession() {
     composerBlocked,
     conversationReadOnly,
     pendingPermissionChange,
+    pendingSandboxChange,
     networkApproval,
     pendingNetworkDecision,
     onInputChange,
@@ -1999,6 +2033,7 @@ export function useDesktopSession() {
     submit,
     sendQueuedMessage,
     changePermission,
+    changeSandboxConfig,
     resolveNetworkApproval,
     toggleWebSearch,
     setMemoryState,

@@ -88,6 +88,7 @@ class FooterComponent(Component):
             else "permissions auto" if permission_mode == "auto"
             else "permissions ask" if permission_mode == "ask" else ""
         )
+        sandbox_part, sandbox_unavailable = self._sandbox_label()
 
         # Ratios and current context are projected centrally. In particular,
         # cumulative input includes cache reads/writes; context is not a sum.
@@ -99,16 +100,16 @@ class FooterComponent(Component):
             f"out={_fmt_num(stats.tokens.output)}"
         )
         cost_part = f"${stats.cost:.4f}" if stats.cost > 0 else ""
-        if visible_width(" | ".join(p for p in (mode_part, permission_part) if p)) > width:
+        if visible_width(" | ".join(p for p in (mode_part, permission_part, sandbox_part) if p)) > width:
             permission_part = "bypass on" if permission_mode == "full_access" else permission_part
-        header_parts = [p for p in (left, mode_part, permission_part, model_part) if p]
+        header_parts = [p for p in (left, mode_part, permission_part, sandbox_part, model_part) if p]
         metric_parts = [p for p in (cache_part, context_part, token_part, cost_part) if p]
         full_line = " | ".join(header_parts + metric_parts)
         if visible_width(full_line) <= width:
             rows = [full_line]
         else:
             header = " | ".join(header_parts)
-            status = " | ".join(p for p in (mode_part, permission_part) if p)
+            status = " | ".join(p for p in (mode_part, permission_part, sandbox_part) if p)
             if visible_width(header) <= width:
                 rows = [header]
             elif status and visible_width(status) <= width:
@@ -118,7 +119,7 @@ class FooterComponent(Component):
                     if available > 0 else status
                 ]
             elif status:
-                rows = _pack_parts([p for p in (mode_part, permission_part) if p], width)
+                rows = _pack_parts([p for p in (mode_part, permission_part, sandbox_part) if p], width)
             else:
                 rows = [truncate_to_width(header, width)]
             rows.extend(_pack_parts(metric_parts, width))
@@ -130,10 +131,29 @@ class FooterComponent(Component):
             row = self._colorize_context(row, metrics, context_part)
             if permission_mode == "full_access" and permission_part:
                 row = row.replace(permission_part, self._theme.fg("warning", permission_part))
+            if sandbox_part:
+                color = "error" if sandbox_unavailable else "accent"
+                row = row.replace(sandbox_part, self._theme.fg(color, sandbox_part))
             rendered.append(self._theme.fg("dim", truncate_to_width(row, width, pad=True)))
         return rendered
 
     # ── helpers ─────────────────────────────────────────────────────────
+
+    def _sandbox_label(self) -> tuple[str, bool]:
+        status_fn = getattr(self._session, "sandbox_status", None)
+        if not callable(status_fn):
+            return "", False
+        try:
+            status = status_fn()
+        except Exception:
+            return "", False
+        if not getattr(status, "enabled", False):
+            return "", False
+        if not getattr(status, "available", False):
+            return "sandbox unavailable", True
+        if getattr(status, "filesystem_mode", "workspace_write") == "read_only":
+            return "sandbox ro", False
+        return "sandbox on", False
 
     def _plan_label(self) -> str:
         """Return the compact, state-aware Plan indicator.

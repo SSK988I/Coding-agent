@@ -10,6 +10,7 @@
     "packages/app/src/coding_agent/modes/interactive/interactive_mode.py",
     "packages/app/src/coding_agent/modes/interactive/components/status_indicator.py",
     "packages/core/src/agent_core/tools/bash.py",
+    "packages/core/src/agent_core/sandbox",
     "packages/core/src/agent_core/session/storage.py",
     "scripts/check_versions.py"
   ]

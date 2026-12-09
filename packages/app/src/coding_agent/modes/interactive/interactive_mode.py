@@ -289,12 +289,125 @@ class InteractiveMode:
                                  else "bypass permissions off · " + ("帮我批准" if mode == "auto" else "请求批准"))
         self._refresh_footer()
 
+    def _cmd_sandbox(self, arg: str = "") -> None:
+        from dataclasses import replace as dc_replace
+        from agent_core.sandbox import (
+            normalize_sandbox_backend,
+            normalize_sandbox_filesystem_mode,
+            normalize_sandbox_network_mode,
+        )
+
+        raw = arg.strip()
+        status = self._session.sandbox_status()
+        if raw.lower() == "status":
+            state_label = (
+                f"已启用（运行中：{status.backend}）" if status.active
+                else f"已启用但不可用（{status.reason or status.error_code}）" if status.enabled
+                else f"已关闭（可用后端：{status.backend or '无'}）"
+            )
+            fs_label = "只读（read_only）" if status.filesystem_mode == "read_only" else "工作区可写（workspace_write）"
+            net_label = "限制出站（restricted）" if status.network_mode == "restricted" else "允许出站（allowed）"
+            lines = [
+                f"Shell 操作系统沙箱：{state_label}",
+                f"- 文件权限：{fs_label}",
+                f"- 出站网络：{net_label}",
+                f"- 平台 / Shell：{status.platform} / {status.shell_kind}",
+            ]
+            if status.writable_paths:
+                lines.append(f"- 额外可写路径：{', '.join(status.writable_paths)}")
+            if status.reason:
+                lines.append(f"- 诊断：{status.reason}")
+            self._add_assistant_text("\n".join(lines))
+            return
+
+        if self._is_responding or self._session.is_processing or self._session.subagents.has_active:
+            self._add_system_message("请先停止当前任务或子代理，再调整 Shell 沙箱设置。")
+            return
+
+        if not raw:
+            subtitle = (
+                f"当前：{'已启用' if status.enabled else '已关闭'} · "
+                f"后端：{status.backend or '不可用'} · "
+                f"网络：{'断网' if status.network_mode == 'restricted' else '允许出站'}"
+            )
+            def select(value: str) -> None:
+                self._restore_editor()
+                self._cmd_sandbox(value)
+            selected = (
+                "off" if not status.enabled
+                else "ro" if status.filesystem_mode == "read_only"
+                else "rw"
+            )
+            self._swap_editor_for(PermissionMenuComponent(
+                self.theme, "Shell 操作系统沙箱", subtitle, [
+                    SelectItem(value="off", label="关闭沙箱", description="Shell 命令按宿主系统权限运行"),
+                    SelectItem(value="rw", label="工作区可写（推荐）", description="仅工作区与临时目录可写，默认断网并屏蔽敏感路径"),
+                    SelectItem(value="ro", label="工作区只读", description="工作区只读、仅临时目录可写，默认断网"),
+                    SelectItem(
+                        value="net-on" if status.network_mode == "restricted" else "net-off",
+                        label="允许沙箱出站联网" if status.network_mode == "restricted" else "恢复沙箱默认断网",
+                        description="仅切换沙箱内出站网络策略，保持文件与凭据隔离",
+                    ),
+                ], select, self._restore_editor, selected=selected,
+            ))
+            return
+
+        current = self._session.sandbox_policy
+        lowered = raw.lower()
+        try:
+            if lowered in {"on", "enable", "true"}:
+                updated = dc_replace(current, enabled=True)
+            elif lowered in {"off", "disable", "false"}:
+                updated = dc_replace(current, enabled=False)
+            elif lowered in {"ro", "read_only", "read-only", "readonly"}:
+                updated = dc_replace(current, enabled=True, filesystem_mode="read_only")
+            elif lowered in {"rw", "workspace_write", "workspace-write"}:
+                updated = dc_replace(current, enabled=True, filesystem_mode="workspace_write")
+            elif lowered in {"net-off", "net-restricted", "offline"}:
+                updated = dc_replace(current, network_mode="restricted")
+            elif lowered in {"net-on", "net-allowed", "online"}:
+                updated = dc_replace(current, network_mode="allowed")
+            elif lowered.startswith("mode "):
+                mode_val = normalize_sandbox_filesystem_mode(raw.split(None, 1)[1])
+                updated = dc_replace(current, enabled=True, filesystem_mode=mode_val)
+            elif lowered.startswith("network "):
+                net_val = normalize_sandbox_network_mode(raw.split(None, 1)[1])
+                updated = dc_replace(current, network_mode=net_val)
+            elif lowered.startswith("backend "):
+                backend_val = normalize_sandbox_backend(raw.split(None, 1)[1])
+                updated = dc_replace(current, backend=backend_val)
+            else:
+                self._add_system_message(
+                    "用法：/sandbox [status|on|off|ro|rw|net-off|net-on|backend <name>]"
+                )
+                return
+            next_status = self._session.set_sandbox_policy(updated)
+        except (OSError, ValueError, PlanModeError) as exc:
+            self._add_system_message(f"沙箱设置更新失败：{exc}")
+            return
+
+        if not next_status.enabled:
+            self._add_system_message("Shell 沙箱已关闭。")
+        elif next_status.active:
+            fs_text = "只读" if next_status.filesystem_mode == "read_only" else "工作区可写"
+            net_text = "断网" if next_status.network_mode == "restricted" else "允许联网"
+            self._add_system_message(
+                f"Shell 沙箱已启用（后端：{next_status.backend}，文件：{fs_text}，网络：{net_text}）。"
+            )
+        else:
+            self._add_system_message(
+                f"Shell 沙箱已启用，但当前环境不可用（{next_status.reason or next_status.error_code}），"
+                "Shell 执行将被阻止直至可用或关闭沙箱。"
+            )
+        self._refresh_footer()
+
     def _on_session_event(self, event: dict) -> None:
         """Refresh display facts at session boundaries, not on every delta."""
         if event.get("type") in {
             "agent_start", "agent_end", "message_end", "turn_end",
             "compaction_start", "compaction_end", "auto_compaction_start", "auto_compaction_end",
             "bash_execution", "collaboration_mode_changed", "plan_state_changed", "plan.stateChanged",
+            "sandbox_changed",
         }:
             self._footer.invalidate()
             self.tui.request_render()
@@ -1022,6 +1135,8 @@ class InteractiveMode:
             self._cmd_plan()
         elif cmd_name == "permissions":
             self._cmd_permissions(" ".join(parts[1:]) if len(parts) > 1 else "")
+        elif cmd_name == "sandbox":
+            self._cmd_sandbox(" ".join(parts[1:]) if len(parts) > 1 else "")
         elif cmd_name == "cancel-plan":
             self._cancel_plan()
         elif cmd_name == "execute-plan":
@@ -2091,6 +2206,11 @@ class InteractiveMode:
         if pieces[0] == "tui_permission_mode":
             self._cmd_permissions(pieces[1])
             return
+        if pieces[0].startswith("sandbox_") and (
+            self._is_responding or self._session.is_processing or self._session.subagents.has_active
+        ):
+            self._add_system_message("请先停止当前任务或子代理，再调整 Shell 沙箱设置。")
+            return
         try:
             settings = manager.set_value(pieces[0], pieces[1])
             self._session.retry_policy = RetryPolicy(
@@ -2103,8 +2223,19 @@ class InteractiveMode:
                 self._session.set_memory_enabled(settings.memory_enabled)
             elif pieces[0] == "memory_auto_extract":
                 self._session.set_memory_auto_extract(settings.memory_auto_extract)
-        except (OSError, TypeError, ValueError) as exc:
+            elif pieces[0].startswith("sandbox_"):
+                from coding_agent.core.settings import sandbox_policy_from_settings
+
+                self._session.set_sandbox_policy(
+                    sandbox_policy_from_settings(settings),
+                    persist=False,
+                )
+                self._refresh_footer()
+        except (OSError, TypeError, ValueError, PlanModeError) as exc:
             self._add_system_message(f"设置更新失败：{exc}")
+            return
+        if pieces[0].startswith("sandbox_"):
+            self._add_system_message(f"已保存并立即生效 `{pieces[0]}`。")
             return
         self._add_system_message(f"已保存 `{pieces[0]}`；必要时重启后生效。")
 

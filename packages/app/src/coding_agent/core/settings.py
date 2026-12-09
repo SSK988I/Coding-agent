@@ -12,6 +12,12 @@ from typing import Any
 
 from coding_agent.core.config import get_settings_path
 from coding_agent.core.providers import normalize_model_id
+from agent_core.sandbox import (
+    SANDBOX_BACKENDS,
+    SANDBOX_FILESYSTEM_MODES,
+    SANDBOX_NETWORK_MODES,
+    ShellSandboxPolicy,
+)
 
 
 @dataclass
@@ -25,6 +31,11 @@ class Settings:
     theme: str = "dark"
     desktop_permission_mode: str = "ask"
     tui_permission_mode: str = "ask"
+    sandbox_enabled: bool = False
+    sandbox_filesystem_mode: str = "workspace_write"
+    sandbox_network_mode: str = "restricted"
+    sandbox_backend: str = "auto"
+    sandbox_docker_image: str | None = None
     auto_retry: bool = True
     max_retries: int = 2
     retry_initial_delay: float = 1.0
@@ -40,6 +51,17 @@ class Settings:
     web_search_backend: str = "zhipu-mcp"
     web_search_max_results: int = 5
     web_search_timeout_seconds: float = 30.0
+
+
+def sandbox_policy_from_settings(settings: Settings) -> ShellSandboxPolicy:
+    """Build a validated ``ShellSandboxPolicy`` from persisted user settings."""
+    return ShellSandboxPolicy(
+        enabled=settings.sandbox_enabled,
+        filesystem_mode=settings.sandbox_filesystem_mode,  # type: ignore[arg-type]
+        network_mode=settings.sandbox_network_mode,  # type: ignore[arg-type]
+        backend=settings.sandbox_backend,  # type: ignore[arg-type]
+        docker_image=settings.sandbox_docker_image,
+    )
 
 
 class SettingsManager:
@@ -97,8 +119,21 @@ class SettingsManager:
         elif value.lower() in {"none", "null", ""}:
             value = None
 
-        setattr(self.settings, key, value)
-        self.save(self.settings)
+        if key == "sandbox_filesystem_mode" and isinstance(value, str):
+            from agent_core.sandbox import normalize_sandbox_filesystem_mode
+
+            value = normalize_sandbox_filesystem_mode(value)
+        elif key == "sandbox_network_mode" and isinstance(value, str):
+            from agent_core.sandbox import normalize_sandbox_network_mode
+
+            value = normalize_sandbox_network_mode(value)
+        elif key == "sandbox_backend" and isinstance(value, str):
+            from agent_core.sandbox import normalize_sandbox_backend
+
+            value = normalize_sandbox_backend(value)
+
+        candidate = Settings(**{**asdict(self.settings), key: value})
+        self.save(candidate)
         return self.settings
 
     @staticmethod
@@ -119,6 +154,18 @@ class SettingsManager:
             raise ValueError("desktop_permission_mode must be ask, auto or full_access")
         if settings.tui_permission_mode not in {"ask", "auto", "full_access"}:
             raise ValueError("tui_permission_mode must be ask, auto or full_access")
+        if not isinstance(settings.sandbox_enabled, bool):
+            raise ValueError("sandbox_enabled must be a boolean")
+        if settings.sandbox_filesystem_mode not in SANDBOX_FILESYSTEM_MODES:
+            raise ValueError("sandbox_filesystem_mode must be read_only or workspace_write")
+        if settings.sandbox_network_mode not in SANDBOX_NETWORK_MODES:
+            raise ValueError("sandbox_network_mode must be restricted or allowed")
+        if settings.sandbox_backend not in SANDBOX_BACKENDS:
+            raise ValueError(f"sandbox_backend must be one of {sorted(SANDBOX_BACKENDS)}")
+        if settings.sandbox_docker_image is not None:
+            if not isinstance(settings.sandbox_docker_image, str):
+                raise ValueError("sandbox_docker_image must be a string or null")
+            settings.sandbox_docker_image = settings.sandbox_docker_image.strip() or None
         if not isinstance(settings.auto_retry, bool):
             raise ValueError("auto_retry must be a boolean")
         if isinstance(settings.max_retries, bool) or not 0 <= settings.max_retries <= 10:
@@ -171,4 +218,4 @@ class SettingsManager:
             return None
 
 
-__all__ = ["Settings", "SettingsManager"]
+__all__ = ["Settings", "SettingsManager", "sandbox_policy_from_settings"]
