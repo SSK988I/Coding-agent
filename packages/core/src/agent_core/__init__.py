@@ -39,6 +39,18 @@ from agent_core.tools.ls import LsTool
 from agent_core.tools.read import ReadTool
 from agent_core.tools.view_image import ViewImageTool
 from agent_core.tools.write import WriteTool
+from agent_core.sandbox import (
+    SandboxBackendName,
+    SandboxExecutionError,
+    SandboxFilesystemMode,
+    SandboxNetworkMode,
+    SandboxStatus,
+    ShellSandboxPolicy,
+    normalize_sandbox_backend,
+    normalize_sandbox_filesystem_mode,
+    normalize_sandbox_network_mode,
+    probe_sandbox_status,
+)
 from agent_core.session import (
     CompactionSettings,
     CompactionResult,
@@ -83,6 +95,17 @@ __all__ = [
     "GitShowTool",
     "FindTool",
     "LsTool",
+    # OS shell sandbox
+    "ShellSandboxPolicy",
+    "SandboxStatus",
+    "SandboxExecutionError",
+    "SandboxBackendName",
+    "SandboxFilesystemMode",
+    "SandboxNetworkMode",
+    "probe_sandbox_status",
+    "normalize_sandbox_backend",
+    "normalize_sandbox_filesystem_mode",
+    "normalize_sandbox_network_mode",
     # session persistence + compaction
     "SessionManager",
     "SessionInfo",

@@ -19,6 +19,14 @@ from typing import Any, Callable
 
 from agent_llm import TextContent
 
+from agent_core.sandbox import (
+    SandboxExecutionError,
+    SandboxProcess,
+    SandboxStatus,
+    ShellSandboxPolicy,
+    probe_sandbox_status,
+    spawn_sandboxed_shell,
+)
 from agent_core.shell import ShellConfig, get_shell_config
 from agent_core.types import AgentToolResult, PlanAccess
 
@@ -113,15 +121,27 @@ class BashTool:
         max_lines: int = DEFAULT_MAX_LINES,
         max_bytes: int = DEFAULT_MAX_BYTES,
         shell_config: ShellConfig | None = None,
+        sandbox_policy: ShellSandboxPolicy | None = None,
     ) -> None:
         self.cwd = cwd
         self.max_lines = max_lines
         self.max_bytes = max_bytes
         # Resolve once and cache. Callers may inject for tests.
         self.shell_config = shell_config or get_shell_config()
+        self.sandbox_policy: ShellSandboxPolicy = sandbox_policy or ShellSandboxPolicy()
+
+    def sandbox_status(self, *, refresh: bool = False) -> SandboxStatus:
+        """Return authoritative OS sandbox availability and active policy state."""
+        return probe_sandbox_status(
+            self.sandbox_policy,
+            default_shell_kind=self.shell_config.shell_kind,
+            refresh=refresh,
+        )
 
     @property
     def shell_kind(self) -> str:
+        if self.sandbox_policy.enabled:
+            return self.sandbox_status().shell_kind
         return self.shell_config.shell_kind
 
     async def execute(
@@ -132,9 +152,16 @@ class BashTool:
         on_update: Callable[[AgentToolResult], None] | None = None,
     ) -> AgentToolResult:
         del tool_call_id
+        from agent_core.types import ToolExecutionError
+
         command = params["command"]
         timeout = params.get("timeout")
         timeout_s = float(timeout) if timeout is not None else float(DEFAULT_TIMEOUT)
+
+        if self.sandbox_policy.enabled:
+            return await self._execute_sandboxed(
+                command, timeout_s=timeout_s, signal=signal, on_update=on_update,
+            )
 
         proc: asyncio.subprocess.Process | None = None
         try:
@@ -146,8 +173,6 @@ class BashTool:
         except TimeoutError:
             if proc is not None:
                 await self._terminate_process_tree(proc)
-            from agent_core.types import ToolExecutionError
-
             raise ToolExecutionError(
                 f"Command timed out after {timeout_s:g}s: {command}",
                 status="timed_out", details={"timeoutSeconds": timeout_s},
@@ -176,6 +201,150 @@ class BashTool:
             content=[TextContent(text=text)], details={"exitCode": exit_code},
             status="completed" if exit_code == 0 else "failed",
         )
+
+    async def _execute_sandboxed(
+        self,
+        command: str,
+        *,
+        timeout_s: float,
+        signal: Any = None,
+        on_update: Callable[[AgentToolResult], None] | None = None,
+    ) -> AgentToolResult:
+        from agent_core.types import ToolExecutionError
+
+        if signal is not None and getattr(signal, "is_set", lambda: False)():
+            raise ToolExecutionError("Operation aborted", status="cancelled")
+
+        policy = self.sandbox_policy
+        sandbox_proc: SandboxProcess | None = None
+        try:
+            sandbox_proc = await spawn_sandboxed_shell(
+                command,
+                workspace=self.cwd,
+                policy=policy,
+                shell_config=self.shell_config,
+            )
+        except SandboxExecutionError as exc:
+            raw_info = exc.details.get("sandbox") if isinstance(exc.details, dict) else None
+            if isinstance(raw_info, dict):
+                sandbox_info = {**raw_info, "enabled": True, "enforced": False, "errorCode": exc.code}
+            else:
+                sandbox_info = {
+                    "enabled": True,
+                    "enforced": False,
+                    "backend": exc.backend,
+                    "filesystemMode": policy.filesystem_mode,
+                    "networkMode": policy.network_mode,
+                    "errorCode": exc.code,
+                }
+            raise ToolExecutionError(
+                str(exc),
+                status="blocked",
+                details={"code": exc.code, "sandbox": sandbox_info},
+            ) from None
+
+        sandbox_meta = {
+            "enabled": True,
+            "enforced": True,
+            "backend": sandbox_proc.backend_name,
+            "filesystemMode": policy.filesystem_mode,
+            "networkMode": policy.network_mode,
+            "shellKind": sandbox_proc.shell_kind,
+        }
+        try:
+            async with asyncio.timeout(timeout_s):
+                stdout_bytes, dropped_bytes = await self._collect_sandbox_output(
+                    sandbox_proc, signal=signal, on_update=on_update,
+                )
+        except TimeoutError:
+            await sandbox_proc.terminate_tree()
+            raise ToolExecutionError(
+                f"Command timed out after {timeout_s:g}s: {command}",
+                status="timed_out",
+                details={"timeoutSeconds": timeout_s, "sandbox": sandbox_meta},
+            ) from None
+        except asyncio.CancelledError:
+            await sandbox_proc.terminate_tree()
+            raise
+        finally:
+            await sandbox_proc.cleanup()
+
+        output = _decode_output(stdout_bytes) if stdout_bytes else ""
+        if dropped_bytes:
+            output = f"... ({dropped_bytes} earlier bytes, truncated)\n{output}"
+        exit_code = sandbox_proc.returncode if sandbox_proc.returncode is not None else -1
+        text = self._tail_truncate(output)
+        if not text.strip():
+            text = "(no output)"
+        if exit_code != 0:
+            text += f"\n[exit code: {exit_code}]"
+
+        return AgentToolResult(
+            content=[TextContent(text=text)],
+            details={"exitCode": exit_code, "sandbox": sandbox_meta},
+            status="completed" if exit_code == 0 else "failed",
+        )
+
+    async def _collect_sandbox_output(
+        self,
+        proc: SandboxProcess,
+        *,
+        signal: Any = None,
+        on_update: Callable[[AgentToolResult], None] | None = None,
+    ) -> tuple[bytes, int]:
+        """Read combined output from an OS-sandboxed process while watching abort."""
+        retained = bytearray()
+        dropped_bytes = 0
+        last_update = 0.0
+
+        async def read_stream() -> None:
+            nonlocal dropped_bytes, last_update
+            while True:
+                chunk = await proc.read_chunk(8192)
+                if not chunk:
+                    return
+                retained.extend(chunk)
+                overflow = len(retained) - self.max_bytes
+                if overflow > 0:
+                    del retained[:overflow]
+                    dropped_bytes += overflow
+                now = time.monotonic()
+                if on_update is not None and (last_update == 0.0 or now - last_update >= 0.05):
+                    preview = _decode_output(bytes(retained))
+                    if dropped_bytes:
+                        preview = f"... ({dropped_bytes} earlier bytes, truncated)\n{preview}"
+                    preview = self._tail_truncate(preview)
+                    on_update(AgentToolResult(content=[TextContent(text=preview)]))
+                    last_update = now
+
+        read_task = asyncio.create_task(read_stream())
+        signal_task: asyncio.Task[Any] | None = None
+        if signal is not None and hasattr(signal, "wait"):
+            signal_task = asyncio.create_task(signal.wait())
+        try:
+            if signal_task is None:
+                await read_task
+            else:
+                done, _ = await asyncio.wait(
+                    {read_task, signal_task}, return_when=asyncio.FIRST_COMPLETED,
+                )
+                if signal_task in done and getattr(signal, "is_set", lambda: False)():
+                    await proc.terminate_tree()
+                    read_task.cancel()
+                    await asyncio.gather(read_task, return_exceptions=True)
+                    from agent_core.types import ToolExecutionError
+
+                    raise ToolExecutionError("Operation aborted", status="cancelled")
+                await read_task
+            await proc.wait()
+        finally:
+            if signal_task is not None:
+                signal_task.cancel()
+                await asyncio.gather(signal_task, return_exceptions=True)
+            if not read_task.done():
+                read_task.cancel()
+                await asyncio.gather(read_task, return_exceptions=True)
+        return bytes(retained), dropped_bytes
 
     async def _collect_output(
         self,
@@ -365,6 +534,45 @@ class BashTool:
         rule as execute), ``exit_code``, ``truncated``, and ``timed_out``.
         """
         timeout_s = float(timeout) if timeout is not None else float(DEFAULT_TIMEOUT)
+        if self.sandbox_policy.enabled:
+            sandbox_proc: SandboxProcess | None = None
+            try:
+                sandbox_proc = await spawn_sandboxed_shell(
+                    command,
+                    workspace=self.cwd,
+                    policy=self.sandbox_policy,
+                    shell_config=self.shell_config,
+                )
+            except SandboxExecutionError as exc:
+                return BashRawResult(output=str(exc), exit_code=-1, error_code=exc.code)
+            try:
+                async with asyncio.timeout(timeout_s):
+                    stdout_bytes, dropped_bytes = await self._collect_sandbox_output(sandbox_proc)
+            except TimeoutError:
+                await sandbox_proc.terminate_tree()
+                return BashRawResult(
+                    output=f"Command timed out after {int(timeout_s)}s",
+                    exit_code=124, timed_out=True,
+                )
+            except asyncio.CancelledError:
+                await sandbox_proc.terminate_tree()
+                raise
+            except Exception as e:
+                return BashRawResult(output=f"Failed to run shell: {e}", exit_code=-1)
+            finally:
+                await sandbox_proc.cleanup()
+
+            output = _decode_output(stdout_bytes) if stdout_bytes else ""
+            if dropped_bytes:
+                output = f"... ({dropped_bytes} earlier bytes, truncated)\n{output}"
+            exit_code = sandbox_proc.returncode if sandbox_proc.returncode is not None else -1
+            lines = output.splitlines()
+            line_truncated = len(lines) > self.max_lines
+            truncated = bool(dropped_bytes) or line_truncated
+            if line_truncated:
+                output = self._tail_truncate(output)
+            return BashRawResult(output=output, exit_code=exit_code, truncated=truncated)
+
         proc: asyncio.subprocess.Process | None = None
         try:
             async with asyncio.timeout(timeout_s):
@@ -404,3 +612,4 @@ class BashRawResult:
     exit_code: int = 0
     truncated: bool = False
     timed_out: bool = False
+    error_code: str | None = None

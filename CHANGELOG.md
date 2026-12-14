@@ -39,6 +39,7 @@
 
 ### 新增
 
+- 为 Shell 工具新增操作系统级 Sandbox 隔离（Linux `bubblewrap` / 原生命名空间、macOS Seatbelt、Windows AppContainer、Docker 兜底）：终端与桌面端共享同一策略与执行边界，支持 `workspace_write` / `read_only` / 指定可写子路径、屏蔽 `.git`/`.ssh`/`.aws`/`.gnupg`/`.env*` 敏感路径与工作区外软链接、默认断网与严格环境变量白名单（剥离宿主密钥），并在子进程及孙进程中强制继承；缺后端或初始化失败时按 fail-closed 明确阻断，CLI 新增 `--sandbox` 等参数、TUI 新增 `/sandbox` 与底栏状态、桌面端新增输入区沙箱选择器和工具卡沙箱标识。
 - 桌面“添加图片”升级为“添加文件”，支持选择、粘贴和拖入普通文件与图片，混合发送、失败恢复与历史附件卡片；文本提供有界摘录，二进制保留工具可读引用。
 - 完善图片识别与本地 `view_image` 工具、格式和尺寸校验；识别默认直接使用多模态模型，需要外部证据时再按公开线索查询。
 - DeepSeek Flash 使用独立 Search API，Pro 保留原生搜索；两者复用 DeepSeek 凭据，并在 Plan drafting 中遵循普通审批策略，其他只读子代理的联网边界不变。

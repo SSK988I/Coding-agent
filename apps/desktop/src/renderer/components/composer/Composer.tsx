@@ -1,10 +1,16 @@
 import type { FormEvent, KeyboardEvent, RefObject } from "react";
 import { Archive, CornerDownLeft, X } from "lucide-react";
-import type { PermissionMode, PlanRevisionPayload, WorkspacePayload } from "../../../shared/types";
+import type {
+  PermissionMode,
+  PlanRevisionPayload,
+  SandboxConfigPatch,
+  WorkspacePayload,
+} from "../../../shared/types";
 import { AttachmentPicker } from "../../attachments/ImageAttachmentPicker";
 import { clipboardAttachmentFiles, type PendingAttachment } from "../../attachments/imageAttachments";
 import type { PendingPlanAction } from "../../utils/format";
 import { PermissionPicker } from "../PermissionPicker";
+import { SandboxPicker } from "../SandboxPicker";
 
 export type QueueDeliveryMode = "steer" | "followUp";
 
@@ -40,6 +46,7 @@ export interface ComposerProps {
   supplementingPlanDigest: string | null;
   pendingSessionArchive: string | null;
   pendingPermissionChange: boolean;
+  pendingSandboxChange?: boolean;
   networkApproval: { approvalId: string; message: string } | null;
   pendingNetworkDecision: boolean;
   error: string | null;
@@ -54,6 +61,7 @@ export interface ComposerProps {
   onEnterPlanMode: () => void;
   onCancelPlan: () => void;
   onChangePermission: (mode: PermissionMode) => Promise<void>;
+  onChangeSandbox?: (patch: SandboxConfigPatch) => Promise<void>;
   onResolveNetworkApproval: (approved: boolean) => void;
   onRestoreArchived: () => void;
   onAbortRun: () => void;
@@ -85,6 +93,7 @@ export function Composer({
   supplementingPlanDigest,
   pendingSessionArchive,
   pendingPermissionChange,
+  pendingSandboxChange = false,
   networkApproval,
   pendingNetworkDecision,
   error,
@@ -99,6 +108,7 @@ export function Composer({
   onEnterPlanMode,
   onCancelPlan,
   onChangePermission,
+  onChangeSandbox,
   onResolveNetworkApproval,
   onRestoreArchived,
   onAbortRun,
@@ -284,6 +294,23 @@ export function Composer({
               pending={pendingPermissionChange}
               onChange={onChangePermission}
             />
+
+            {onChangeSandbox && (
+              <SandboxPicker
+                key={`sandbox-${workspace?.sessionId ?? "none"}`}
+                sandbox={workspace?.sandbox}
+                disabled={
+                  !workspace
+                  || running
+                  || compacting
+                  || conversationReadOnly
+                  || sessionNavigating
+                  || (workspace.subagents ?? []).some((task) => task.status === "queued" || task.status === "running")
+                }
+                pending={pendingSandboxChange}
+                onChange={onChangeSandbox}
+              />
+            )}
 
             <button
               type="button"

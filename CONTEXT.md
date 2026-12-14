@@ -19,11 +19,12 @@ Coding Agent is one local programming agent with two presentation adapters: a te
 - **Context pivot**: user-directed compaction into a next-phase brief on the same branch. It changes model context, not Plan authorization or the original history.
 - **Read-only subagent**: a bounded independent investigation or review. It receives an explicit brief and reports findings; it cannot inherit parent write/control capabilities.
 - **Tool outcome**: the runtime's terminal result, distinct from task verification. Missing evidence stays unknown after recovery.
+- **Shell Sandbox**: OS-level kernel isolation around `BashTool` commands and all child processes, orthogonal to Plan Mode and approval modes.
 
 ## Ownership boundaries
 
 ```text
-agent_core                 append-only data model, agent loop, tool metadata
+agent_core                 append-only data model, agent loop, tool metadata, OS shell sandbox
 coding_agent.core          AgentSession, Plan state machine, prompt and policy
 coding_agent.cli/modes     CLI flags, resumable text/JSON, TUI interaction
 coding_agent.desktop       versioned sidecar RPC adapter and approval UI boundary
@@ -41,3 +42,4 @@ The model can propose text and request a structured question. It cannot change C
 5. Unknown custom tools are blocked in Plan Mode.
 6. Active-branch reduction is the recovery source of truth.
 7. Mode-only sessions do not become empty JSONL artifacts.
+8. When Shell Sandbox is enabled, approvals or `full_access` never relax OS isolation, and missing/failed backends fail closed.

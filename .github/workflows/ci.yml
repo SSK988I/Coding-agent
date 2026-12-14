@@ -23,14 +23,44 @@ jobs:
           enable-cache: true
       - name: 安装工作区依赖
         run: uv sync --locked
+      - name: 安装 Linux Sandbox 运行时（bubblewrap 与 Docker 测试镜像）
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y bubblewrap
+          docker pull alpine:latest
       - name: 代码规范检查
         run: uv run ruff check .
       - name: 发布关键路径类型检查
         run: uv run pyright --project pyrightconfig.release.json
       - name: 运行测试
+        env:
+          CODING_AGENT_REQUIRE_OS_SANDBOX_TESTS: "1"
+          CODING_AGENT_REQUIRE_DOCKER_SANDBOX_TESTS: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: uv run pytest -q
       - name: CLI 冒烟测试
         run: uv run coding-agent --help
+
+  sandbox-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: 安装 uv 和 Python
+        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          python-version: "3.13"
+          enable-cache: true
+      - name: 安装工作区依赖
+        run: uv sync --locked
+      - name: macOS 类型检查
+        run: uv run pyright --project pyrightconfig.release.json
+      - name: 运行 macOS Seatbelt 沙箱测试
+        env:
+          CODING_AGENT_REQUIRE_OS_SANDBOX_TESTS: "1"
+        run: >-
+          uv run pytest -q
+          packages/core/tests/test_sandbox_policy.py
+          packages/core/tests/test_sandbox_os_isolation.py
+          packages/app/tests/test_shell_sandbox_surfaces.py
 
   build:
     strategy:

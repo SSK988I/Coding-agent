@@ -151,7 +151,7 @@ _LEGACY_LOCAL_SLASH_COMMANDS = frozenset({
     "help", "new", "model", "compact", "subagents", "clear",
     "session", "plan", "cancel-plan", "execute-plan", "memory",
     "login", "logout", "thinking", "tree", "resume", "settings",
-    "name", "permissions", "export", "copy", "hotkeys", "exit", "quit",
+    "name", "permissions", "sandbox", "export", "copy", "hotkeys", "exit", "quit",
 })
 
 

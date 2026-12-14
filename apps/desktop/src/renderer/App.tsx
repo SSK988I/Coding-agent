@@ -404,6 +404,7 @@ export function App() {
               supplementingPlanDigest={session.supplementingPlanDigest}
               pendingSessionArchive={session.pendingSessionArchive}
               pendingPermissionChange={session.pendingPermissionChange}
+              pendingSandboxChange={session.pendingSandboxChange}
               networkApproval={session.networkApproval}
               pendingNetworkDecision={session.pendingNetworkDecision}
               error={session.error}
@@ -418,6 +419,7 @@ export function App() {
               onEnterPlanMode={() => void session.enterPlanMode()}
               onCancelPlan={() => void session.cancelPlan()}
               onChangePermission={session.changePermission}
+              onChangeSandbox={session.changeSandboxConfig}
               onResolveNetworkApproval={(approved) => void session.resolveNetworkApproval(approved)}
               onRestoreArchived={() => workspace ? void session.setSessionArchived(workspace.sessionId, false) : undefined}
               onAbortRun={() => void session.abortPlanExecution()}

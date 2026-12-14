@@ -10,6 +10,11 @@ import argparse
 import sys
 from dataclasses import dataclass, field
 
+from agent_core.sandbox import (
+    normalize_sandbox_backend,
+    normalize_sandbox_filesystem_mode,
+    normalize_sandbox_network_mode,
+)
 from coding_agent.core.config import APP_NAME, VERSION
 from coding_agent.core.permissions import normalize_permission_mode
 
@@ -46,6 +51,11 @@ class Args:
     no_builtin_tools: bool = False
     permission_mode: str | None = None
     web_search: bool | None = None
+    sandbox: bool | None = None
+    sandbox_mode: str | None = None
+    sandbox_network: str | None = None
+    sandbox_writable_paths: list[str] | None = None
+    sandbox_backend: str | None = None
 
     no_context_files: bool = False
 
@@ -124,6 +134,27 @@ def _parse_comma_list(value: str) -> list[str]:
 def _parse_permission_mode(value: str) -> str:
     try:
         return normalize_permission_mode(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _parse_sandbox_mode(value: str) -> str:
+    try:
+        return normalize_sandbox_filesystem_mode(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _parse_sandbox_network(value: str) -> str:
+    try:
+        return normalize_sandbox_network_mode(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _parse_sandbox_backend(value: str) -> str:
+    try:
+        return normalize_sandbox_backend(value)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
@@ -278,6 +309,45 @@ def build_parser() -> argparse.ArgumentParser:
     permission_group.add_argument(
         "--dangerously-skip-permissions", dest="permission_mode",
         action="store_const", const="full_access", help="本次运行跳过工具审批（仍遵守 Plan 工具限制）",
+    )
+    sandbox_group = tool_group.add_mutually_exclusive_group()
+    sandbox_group.add_argument(
+        "--sandbox",
+        dest="sandbox",
+        action="store_true",
+        help="为本次运行的 Shell 工具启用操作系统级沙箱隔离",
+    )
+    sandbox_group.add_argument(
+        "--no-sandbox",
+        dest="sandbox",
+        action="store_false",
+        help="为本次运行禁用 Shell 工具操作系统级沙箱隔离",
+    )
+    parser.set_defaults(sandbox=None)
+    tool_group.add_argument(
+        "--sandbox-mode",
+        type=_parse_sandbox_mode,
+        metavar="workspace_write|read_only",
+        help="Shell 沙箱文件写入策略（workspace_write 或 read_only）",
+    )
+    tool_group.add_argument(
+        "--sandbox-network",
+        type=_parse_sandbox_network,
+        metavar="restricted|allowed",
+        help="Shell 沙箱出站网络策略（默认 restricted 断网，可设为 allowed）",
+    )
+    tool_group.add_argument(
+        "--sandbox-writable-path",
+        dest="sandbox_writable_paths",
+        action="append",
+        metavar="PATH",
+        help="在 Shell 沙箱内允许写入的工作区子路径（可多次使用）",
+    )
+    tool_group.add_argument(
+        "--sandbox-backend",
+        type=_parse_sandbox_backend,
+        metavar="auto|linux-bwrap|linux-namespace|macos-seatbelt|windows-appcontainer|docker",
+        help="显式指定 Shell 沙箱后端（默认 auto）",
     )
 
     # ── Project context ──────────────────────────────────────────────────
@@ -490,6 +560,13 @@ def _apply_namespace(args: Args, ns: argparse.Namespace) -> None:
     args.no_tools = ns.no_tools
     args.no_builtin_tools = ns.no_builtin_tools
     args.web_search = ns.web_search
+    args.sandbox = ns.sandbox
+    args.sandbox_mode = ns.sandbox_mode
+    args.sandbox_network = ns.sandbox_network
+    args.sandbox_writable_paths = (
+        list(ns.sandbox_writable_paths) if ns.sandbox_writable_paths else None
+    )
+    args.sandbox_backend = ns.sandbox_backend
 
     args.no_context_files = ns.no_context_files
     args.skill_paths = list(ns.skill_paths) if ns.skill_paths else None
