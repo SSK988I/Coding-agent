@@ -33,7 +33,16 @@ _PREFERRED_LOCAL_IMAGES = (
 
 def _find_local_docker_image(docker_bin: str, configured: str | None) -> str | None:
     if configured:
-        return configured
+        try:
+            inspect = subprocess.run(
+                [docker_bin, "image", "inspect", configured],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            return configured if inspect.returncode == 0 else None
+        except (OSError, subprocess.SubprocessError):
+            return None
     try:
         proc = subprocess.run(
             [docker_bin, "images", "--format", "{{.Repository}}:{{.Tag}}"],
@@ -180,7 +189,11 @@ class DockerSandboxBackend(SandboxBackend):
         docker_bin = shutil.which("docker")
         if not docker_bin:
             raise SandboxExecutionError("SANDBOX_UNAVAILABLE", "未安装 docker CLI", backend=self.name)
-        image = _find_local_docker_image(docker_bin, policy.docker_image or self._configured_image)
+        image = await asyncio.to_thread(
+            _find_local_docker_image,
+            docker_bin,
+            policy.docker_image or self._configured_image,
+        )
         if not image:
             raise SandboxExecutionError(
                 "SANDBOX_UNAVAILABLE",

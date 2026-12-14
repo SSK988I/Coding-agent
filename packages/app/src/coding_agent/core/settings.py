@@ -5,7 +5,7 @@ import json
 import os
 import shutil
 import warnings
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -16,8 +16,20 @@ from agent_core.sandbox import (
     SANDBOX_BACKENDS,
     SANDBOX_FILESYSTEM_MODES,
     SANDBOX_NETWORK_MODES,
+    SandboxExecutionError,
     ShellSandboxPolicy,
+    resolve_canonical_workspace,
+    validate_extra_paths,
 )
+
+
+def normalize_workspace_key(workspace: str) -> str:
+    """Return a stable canonical lookup key for per-workspace settings."""
+    try:
+        resolved = os.path.realpath(os.path.abspath(workspace))
+    except OSError:
+        resolved = os.path.abspath(workspace)
+    return os.path.normcase(resolved)
 
 
 @dataclass
@@ -36,6 +48,7 @@ class Settings:
     sandbox_network_mode: str = "restricted"
     sandbox_backend: str = "auto"
     sandbox_docker_image: str | None = None
+    sandbox_writable_paths_by_workspace: dict[str, list[str]] = field(default_factory=dict)
     auto_retry: bool = True
     max_retries: int = 2
     retry_initial_delay: float = 1.0
@@ -53,12 +66,62 @@ class Settings:
     web_search_timeout_seconds: float = 30.0
 
 
-def sandbox_policy_from_settings(settings: Settings) -> ShellSandboxPolicy:
-    """Build a validated ``ShellSandboxPolicy`` from persisted user settings."""
+def sandbox_policy_from_settings(
+    settings: Settings,
+    *,
+    workspace: str | None = None,
+) -> ShellSandboxPolicy:
+    """Build a validated ``ShellSandboxPolicy`` from persisted user settings.
+
+    When *workspace* is provided, any saved per-workspace writable paths are
+    re-validated against the current filesystem state and unsafe/missing entries
+    are dropped rather than blocking workspace startup or weakening isolation.
+    """
+    writable_paths: tuple[str, ...] = ()
+    if workspace:
+        ws_key = normalize_workspace_key(workspace)
+        raw_saved = settings.sandbox_writable_paths_by_workspace.get(ws_key)
+        if raw_saved is None:
+            for stored_key, stored_paths in settings.sandbox_writable_paths_by_workspace.items():
+                if normalize_workspace_key(stored_key) == ws_key:
+                    raw_saved = stored_paths
+                    break
+        if raw_saved:
+            try:
+                canonical_ws = resolve_canonical_workspace(workspace)
+            except SandboxExecutionError as exc:
+                warnings.warn(
+                    f"Ignoring saved sandbox writable paths for {workspace}: {exc}",
+                    stacklevel=2,
+                )
+            else:
+                validated: list[str] = []
+                seen_real: set[str] = set()
+                for raw in raw_saved:
+                    trimmed = raw.strip()
+                    if not trimmed:
+                        continue
+                    try:
+                        resolved_tuple = validate_extra_paths(canonical_ws, (trimmed,), writable=True)
+                    except SandboxExecutionError as exc:
+                        warnings.warn(
+                            f"Dropping invalid saved sandbox writable path {trimmed!r} for {workspace}: {exc}",
+                            stacklevel=2,
+                        )
+                        continue
+                    if not resolved_tuple:
+                        continue
+                    norm_real = os.path.normcase(resolved_tuple[0])
+                    if norm_real not in seen_real:
+                        seen_real.add(norm_real)
+                        validated.append(trimmed)
+                writable_paths = tuple(validated)
+
     return ShellSandboxPolicy(
         enabled=settings.sandbox_enabled,
         filesystem_mode=settings.sandbox_filesystem_mode,  # type: ignore[arg-type]
         network_mode=settings.sandbox_network_mode,  # type: ignore[arg-type]
+        writable_paths=writable_paths,
         backend=settings.sandbox_backend,  # type: ignore[arg-type]
         docker_image=settings.sandbox_docker_image,
     )
@@ -104,6 +167,10 @@ class SettingsManager:
         """Validate one user-facing value and persist it."""
         if key not in {item.name for item in fields(Settings)} - {"version"}:
             raise ValueError(f"Unknown setting: {key}")
+        if key == "sandbox_writable_paths_by_workspace":
+            raise ValueError(
+                "sandbox_writable_paths_by_workspace 按工作区管理，请通过桌面端沙箱配置或 --sandbox-writable-path 设置"
+            )
 
         current = getattr(self.settings, key)
         value: Any = raw_value.strip()
@@ -166,6 +233,22 @@ class SettingsManager:
             if not isinstance(settings.sandbox_docker_image, str):
                 raise ValueError("sandbox_docker_image must be a string or null")
             settings.sandbox_docker_image = settings.sandbox_docker_image.strip() or None
+        if not isinstance(settings.sandbox_writable_paths_by_workspace, dict):
+            raise ValueError("sandbox_writable_paths_by_workspace must be an object mapping workspaces to string arrays")
+        cleaned_by_ws: dict[str, list[str]] = {}
+        for raw_ws, raw_paths in settings.sandbox_writable_paths_by_workspace.items():
+            if not isinstance(raw_ws, str) or not raw_ws.strip():
+                raise ValueError("sandbox_writable_paths_by_workspace keys must be non-empty strings")
+            if not isinstance(raw_paths, list) or not all(isinstance(item, str) for item in raw_paths):
+                raise ValueError("sandbox_writable_paths_by_workspace values must be lists of strings")
+            deduped: list[str] = []
+            for item in raw_paths:
+                stripped = item.strip()
+                if stripped and stripped not in deduped:
+                    deduped.append(stripped)
+            if deduped:
+                cleaned_by_ws[raw_ws.strip()] = deduped
+        settings.sandbox_writable_paths_by_workspace = cleaned_by_ws
         if not isinstance(settings.auto_retry, bool):
             raise ValueError("auto_retry must be a boolean")
         if isinstance(settings.max_retries, bool) or not 0 <= settings.max_retries <= 10:
@@ -218,4 +301,9 @@ class SettingsManager:
             return None
 
 
-__all__ = ["Settings", "SettingsManager", "sandbox_policy_from_settings"]
+__all__ = [
+    "Settings",
+    "SettingsManager",
+    "normalize_workspace_key",
+    "sandbox_policy_from_settings",
+]

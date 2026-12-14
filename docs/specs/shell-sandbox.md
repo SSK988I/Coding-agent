@@ -103,6 +103,10 @@ When enabled, every supported backend enforces:
 - `sandbox_network_mode`: `"restricted"` | `"allowed"` (default `"restricted"`)
 - `sandbox_backend`: `"auto"` | backend name (default `"auto"`)
 - `sandbox_docker_image`: `string | null` (default `null`)
+- `sandbox_writable_paths_by_workspace`: `dict[str, list[str]]` (default `{}`) —
+  per-workspace persisted `writablePaths`, automatically re-validated against
+  workspace boundaries and sensitive-path rules on reload (missing or unsafe
+  entries are dropped with a warning).
 
 ### CLI Flags (launch-scoped override; does not overwrite `settings.json`)
 
@@ -117,18 +121,24 @@ When enabled, every supported backend enforces:
 - `/sandbox`: opens an interactive menu showing current sandbox status and
   allowing switching between off, `workspace_write`, `read_only`, and network
   `restricted` / `allowed`.
-- `/sandbox status|on|off|ro|rw|net-off|net-on`: inspects or updates sandbox
-  settings directly when the session is idle.
+- `/sandbox status|refresh|on|off|ro|rw|net-off|net-on|backend <name>`: inspects,
+  refreshes backend availability, or updates sandbox settings directly when the
+  session is idle. Updating a single `sandbox_*` key via `/settings` only
+  changes that field on the active session policy without discarding other CLI
+  launch overrides.
 - The TUI footer displays `sandbox on` / `sandbox ro` when active, or
   `sandbox unavailable` (highlighted) when enabled but no backend is available.
 
 ### Desktop RPC & UI
 
-- `sandbox.status`: returns `{sessionId, sandbox}`.
-- `sandbox.setConfig`: accepts `{enabled?, filesystemMode?, networkMode?, writablePaths?, backend?}`
+- Backend preflight probes execute off the asyncio event loop (`asyncio.to_thread`),
+  and failed probes expire after a short TTL (15s) so host fixes (such as starting
+  Docker or pulling an image) recover automatically without restarting the app.
+- `sandbox.status`: accepts `{refresh?: bool}` and returns `{sessionId, sandbox}`.
+- `sandbox.setConfig`: accepts `{enabled?, filesystemMode?, networkMode?, writablePaths?, backend?, dockerImage?, refresh?}`
   when no run, compaction, side conversation, or subagent is active; persists
-  settings before updating live state, emits `sandbox.changed`, and returns
-  `{sessionId, sandbox}`.
+  settings (including per-workspace `writablePaths`) before updating live state,
+  emits `sandbox.changed`, and returns `{sessionId, sandbox}`.
 - `workspace.open`, `session.new`, `session.open`, and `session.snapshot`
   include `sandbox` (`enabled`, `active`, `available`, `backend`,
   `requestedBackend`, `filesystemMode`, `networkMode`, `writablePaths`,

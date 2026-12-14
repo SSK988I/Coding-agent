@@ -498,7 +498,7 @@ def main(argv: list[str] | None = None) -> int:
     from agent_core.sandbox import ShellSandboxPolicy
     from coding_agent.core.settings import sandbox_policy_from_settings
 
-    base_sandbox = sandbox_policy_from_settings(settings)
+    base_sandbox = sandbox_policy_from_settings(settings, workspace=cwd)
     sandbox_override_supplied = any(
         val is not None
         for val in (

@@ -298,8 +298,9 @@ class InteractiveMode:
         )
 
         raw = arg.strip()
-        status = self._session.sandbox_status()
-        if raw.lower() == "status":
+        lowered = raw.lower()
+        if lowered in {"status", "refresh"}:
+            status = self._session.sandbox_status(refresh=True)
             state_label = (
                 f"已启用（运行中：{status.backend}）" if status.active
                 else f"已启用但不可用（{status.reason or status.error_code}）" if status.enabled
@@ -318,7 +319,10 @@ class InteractiveMode:
             if status.reason:
                 lines.append(f"- 诊断：{status.reason}")
             self._add_assistant_text("\n".join(lines))
+            self._refresh_footer()
             return
+
+        status = self._session.sandbox_status()
 
         if self._is_responding or self._session.is_processing or self._session.subagents.has_active:
             self._add_system_message("请先停止当前任务或子代理，再调整 Shell 沙箱设置。")
@@ -353,16 +357,19 @@ class InteractiveMode:
             return
 
         current = self._session.sandbox_policy
-        lowered = raw.lower()
+        should_refresh = False
         try:
             if lowered in {"on", "enable", "true"}:
                 updated = dc_replace(current, enabled=True)
+                should_refresh = True
             elif lowered in {"off", "disable", "false"}:
                 updated = dc_replace(current, enabled=False)
             elif lowered in {"ro", "read_only", "read-only", "readonly"}:
                 updated = dc_replace(current, enabled=True, filesystem_mode="read_only")
+                should_refresh = not current.enabled
             elif lowered in {"rw", "workspace_write", "workspace-write"}:
                 updated = dc_replace(current, enabled=True, filesystem_mode="workspace_write")
+                should_refresh = not current.enabled
             elif lowered in {"net-off", "net-restricted", "offline"}:
                 updated = dc_replace(current, network_mode="restricted")
             elif lowered in {"net-on", "net-allowed", "online"}:
@@ -370,18 +377,20 @@ class InteractiveMode:
             elif lowered.startswith("mode "):
                 mode_val = normalize_sandbox_filesystem_mode(raw.split(None, 1)[1])
                 updated = dc_replace(current, enabled=True, filesystem_mode=mode_val)
+                should_refresh = not current.enabled
             elif lowered.startswith("network "):
                 net_val = normalize_sandbox_network_mode(raw.split(None, 1)[1])
                 updated = dc_replace(current, network_mode=net_val)
             elif lowered.startswith("backend "):
                 backend_val = normalize_sandbox_backend(raw.split(None, 1)[1])
                 updated = dc_replace(current, backend=backend_val)
+                should_refresh = True
             else:
                 self._add_system_message(
-                    "用法：/sandbox [status|on|off|ro|rw|net-off|net-on|backend <name>]"
+                    "用法：/sandbox [status|refresh|on|off|ro|rw|net-off|net-on|backend <name>]"
                 )
                 return
-            next_status = self._session.set_sandbox_policy(updated)
+            next_status = self._session.set_sandbox_policy(updated, refresh=should_refresh)
         except (OSError, ValueError, PlanModeError) as exc:
             self._add_system_message(f"沙箱设置更新失败：{exc}")
             return
@@ -2224,12 +2233,26 @@ class InteractiveMode:
             elif pieces[0] == "memory_auto_extract":
                 self._session.set_memory_auto_extract(settings.memory_auto_extract)
             elif pieces[0].startswith("sandbox_"):
-                from coding_agent.core.settings import sandbox_policy_from_settings
+                from dataclasses import replace as dc_replace
 
-                self._session.set_sandbox_policy(
-                    sandbox_policy_from_settings(settings),
-                    persist=False,
-                )
+                sandbox_field_map = {
+                    "sandbox_enabled": "enabled",
+                    "sandbox_filesystem_mode": "filesystem_mode",
+                    "sandbox_network_mode": "network_mode",
+                    "sandbox_backend": "backend",
+                    "sandbox_docker_image": "docker_image",
+                }
+                policy_field = sandbox_field_map.get(pieces[0])
+                if policy_field is not None:
+                    updated_policy = dc_replace(
+                        self._session.sandbox_policy,
+                        **{policy_field: getattr(settings, pieces[0])},
+                    )
+                    self._session.set_sandbox_policy(
+                        updated_policy,
+                        persist=False,
+                        refresh=pieces[0] in {"sandbox_enabled", "sandbox_backend", "sandbox_docker_image"},
+                    )
                 self._refresh_footer()
         except (OSError, TypeError, ValueError, PlanModeError) as exc:
             self._add_system_message(f"设置更新失败：{exc}")

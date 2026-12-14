@@ -5,6 +5,8 @@ from agent_core.sandbox.env import build_sandbox_env
 from agent_core.sandbox.linux_bwrap import build_bwrap_args
 from agent_core.sandbox.macos_seatbelt import build_seatbelt_profile
 from agent_core.sandbox.manager import (
+    async_probe_sandbox_status,
+    async_resolve_sandbox_backend,
     clear_probe_cache,
     probe_sandbox_status,
     resolve_sandbox_backend,
@@ -28,6 +30,7 @@ from agent_core.sandbox.policy import (
     normalize_sandbox_backend,
     normalize_sandbox_filesystem_mode,
     normalize_sandbox_network_mode,
+    resolve_canonical_workspace,
     validate_extra_paths,
 )
 from agent_core.sandbox.windows_appcontainer import (
@@ -50,6 +53,8 @@ __all__ = [
     "SandboxStatus",
     "SensitiveTarget",
     "ShellSandboxPolicy",
+    "async_probe_sandbox_status",
+    "async_resolve_sandbox_backend",
     "build_bwrap_args",
     "build_docker_args",
     "build_sandbox_env",
@@ -64,6 +69,7 @@ __all__ = [
     "normalize_sandbox_filesystem_mode",
     "normalize_sandbox_network_mode",
     "probe_sandbox_status",
+    "resolve_canonical_workspace",
     "resolve_sandbox_backend",
     "spawn_sandboxed_shell",
     "validate_extra_paths",

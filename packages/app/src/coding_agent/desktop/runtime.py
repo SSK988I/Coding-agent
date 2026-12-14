@@ -15,6 +15,7 @@ from agent_core.sandbox import (
     normalize_sandbox_backend,
     normalize_sandbox_filesystem_mode,
     normalize_sandbox_network_mode,
+    resolve_canonical_workspace,
     validate_extra_paths,
 )
 from agent_core.session.ids import is_valid_session_id
@@ -320,7 +321,7 @@ class DesktopRuntime:
             web_search_backend_name=settings.web_search_backend,
             web_search_max_results=settings.web_search_max_results,
             web_search_timeout_seconds=settings.web_search_timeout_seconds,
-            sandbox_policy=sandbox_policy_from_settings(settings),
+            sandbox_policy=sandbox_policy_from_settings(settings, workspace=str(workspace)),
         )
         self._workspace = workspace
         self._session = AgentSession(config)
@@ -554,7 +555,7 @@ class DesktopRuntime:
             "subagents": self._subagent_payload(session),
             "permissionMode": self._permission_mode,
             "webSearch": self._web_search_payload(session),
-            "sandbox": self._sandbox_payload(session),
+            "sandbox": await self._sandbox_payload_async(session),
             **self._turn_changes_payload(session),
         }
 
@@ -834,7 +835,7 @@ class DesktopRuntime:
             # still-authoritative session on both success and failure.
             self._workbench = WorkspaceWorkbench(self._require_workspace(), session.session_manager.header.id, get_agent_dir() / "workbench")
             self._side_conversations = SideConversations(session, self._workbench.storage, self._publish, lambda: self._permission_mode)
-        payload = self._workspace_payload()
+        payload = await self._workspace_payload_async()
         self._publish("session.changed", payload)
         return payload
 
@@ -1342,10 +1343,13 @@ class DesktopRuntime:
         self._publish("webSearch.changed", payload)
         return payload
 
-    def _sandbox_payload(self, session: Any) -> dict[str, Any]:
+    def _sandbox_payload(self, session: Any, *, refresh: bool = False) -> dict[str, Any]:
         status_fn = getattr(session, "sandbox_status", None)
         if callable(status_fn):
-            status = status_fn()
+            try:
+                status = status_fn(refresh=refresh)
+            except TypeError:
+                status = status_fn()
             to_payload = getattr(status, "to_payload", None)
             if callable(to_payload):
                 return cast(dict[str, Any], to_payload())
@@ -1366,12 +1370,23 @@ class DesktopRuntime:
             "errorCode": None,
         }
 
+    async def _sandbox_payload_async(self, session: Any, *, refresh: bool = False) -> dict[str, Any]:
+        async_status_fn = getattr(session, "async_sandbox_status", None)
+        if callable(async_status_fn):
+            status = await cast(Awaitable[Any], async_status_fn(refresh=refresh))
+            to_payload = getattr(status, "to_payload", None)
+            if callable(to_payload):
+                return cast(dict[str, Any], to_payload())
+        return await asyncio.to_thread(self._sandbox_payload, session, refresh=refresh)
+
     async def _sandbox_status(self, params: dict[str, Any]) -> dict[str, Any]:
-        del params
+        refresh = params.get("refresh", False)
+        if not isinstance(refresh, bool):
+            raise RpcError("INVALID_PARAMS", "refresh 必须是布尔值")
         session = self._require_session()
         return {
             "sessionId": session.session_manager.header.id,
-            "sandbox": self._sandbox_payload(session),
+            "sandbox": await self._sandbox_payload_async(session, refresh=refresh),
         }
 
     async def _sandbox_set_config(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -1391,6 +1406,7 @@ class DesktopRuntime:
         writable_paths = current.writable_paths
         backend = current.backend
         docker_image = current.docker_image
+        refresh = False
 
         if "enabled" in params:
             raw_enabled = params["enabled"]
@@ -1431,6 +1447,11 @@ class DesktopRuntime:
             if raw_image is not None and not isinstance(raw_image, str):
                 raise RpcError("INVALID_PARAMS", "dockerImage 必须是字符串或 null")
             docker_image = raw_image.strip() or None if isinstance(raw_image, str) else None
+        if "refresh" in params:
+            raw_refresh = params["refresh"]
+            if not isinstance(raw_refresh, bool):
+                raise RpcError("INVALID_PARAMS", "refresh 必须是布尔值")
+            refresh = raw_refresh
 
         updated = replace(
             current,
@@ -1443,16 +1464,34 @@ class DesktopRuntime:
         )
         if updated.writable_paths:
             try:
+                canonical_ws = resolve_canonical_workspace(str(self._require_workspace()))
                 validate_extra_paths(
-                    str(self._require_workspace()),
+                    canonical_ws,
                     updated.writable_paths,
                     writable=True,
                 )
             except SandboxExecutionError as exc:
                 raise RpcError("INVALID_PARAMS", str(exc)) from exc
 
+        should_refresh = (
+            refresh
+            or (updated.enabled and not current.enabled)
+            or (updated.backend != current.backend)
+            or (updated.docker_image != current.docker_image)
+        )
         try:
-            status = session.set_sandbox_policy(updated, persist=True)
+            async_setter = getattr(session, "async_set_sandbox_policy", None)
+            if callable(async_setter):
+                status = await cast(
+                    Awaitable[Any],
+                    async_setter(updated, persist=True, refresh=should_refresh),
+                )
+            else:
+                status = await asyncio.to_thread(
+                    session.set_sandbox_policy,
+                    updated,
+                    persist=True,
+                )
         except PlanModeError as exc:
             raise RpcError(exc.code, str(exc)) from exc
         except (OSError, ValueError) as exc:
@@ -1579,7 +1618,7 @@ class DesktopRuntime:
             "event": {"type": event_type, "payload": to_jsonable(payload)},
         })
 
-    def _workspace_payload(self) -> dict[str, Any]:
+    def _workspace_payload(self, *, sandbox_payload: dict[str, Any] | None = None) -> dict[str, Any]:
         session = self._require_session()
         memory = {
             "enabled": bool(getattr(session, "memory_enabled", False)),
@@ -1602,15 +1641,20 @@ class DesktopRuntime:
             "memory": memory,
             "subagents": self._subagent_payload(session),
             "webSearch": self._web_search_payload(session),
-            "sandbox": self._sandbox_payload(session),
+            "sandbox": sandbox_payload if sandbox_payload is not None else self._sandbox_payload(session),
             "permissionMode": self._permission_mode,
             "stats": to_jsonable(session.get_stats()),
             **self._turn_changes_payload(session),
         }
 
+    async def _workspace_payload_async(self) -> dict[str, Any]:
+        session = self._require_session()
+        sandbox = await self._sandbox_payload_async(session)
+        return self._workspace_payload(sandbox_payload=sandbox)
+
     async def _workspace_payload_with_memory(self) -> dict[str, Any]:
         """Return a workspace snapshot with authoritative persisted memory counts."""
-        payload = self._workspace_payload()
+        payload = await self._workspace_payload_async()
         session = self._require_session()
         overview_fn = cast(
             Callable[[], Awaitable[Any]] | None,

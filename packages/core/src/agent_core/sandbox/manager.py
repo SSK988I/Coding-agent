@@ -1,9 +1,13 @@
 """Backend registry, platform auto-selection, cached probing, and execution entrypoint."""
 from __future__ import annotations
 
+import asyncio
+from dataclasses import dataclass
 import os
 import shutil
 import sys
+import threading
+import time
 from typing import Callable
 
 from agent_core.sandbox.base import SandboxBackend, SandboxProbeResult, SandboxProcess
@@ -20,12 +24,30 @@ from agent_core.sandbox.policy import (
 from agent_core.sandbox.windows_appcontainer import WindowsAppContainerBackend
 from agent_core.shell import ShellConfig
 
-_PROBE_CACHE: dict[tuple[str, str, str | None, str | None, str | None], SandboxProbeResult] = {}
+_CacheKey = tuple[str, str, str | None, str | None, str | None]
+
+# Failed probes expire after a short TTL so recovering the host environment
+# (e.g. starting Docker daemon, pulling an image, installing bwrap) takes effect
+# without restarting the process, while avoiding repeated 5s probes on every poll.
+_FAILURE_PROBE_TTL_SECONDS = 15.0
+
+
+@dataclass(frozen=True)
+class _ProbeCacheEntry:
+    result: SandboxProbeResult
+    recorded_at: float
+
+
+_PROBE_CACHE: dict[_CacheKey, _ProbeCacheEntry] = {}
+_PROBE_CACHE_LOCK = threading.Lock()
+_PROBE_KEY_LOCKS: dict[_CacheKey, threading.Lock] = {}
 
 
 def clear_probe_cache() -> None:
     """Clear cached backend preflight probes (useful for tests)."""
-    _PROBE_CACHE.clear()
+    with _PROBE_CACHE_LOCK:
+        _PROBE_CACHE.clear()
+        _PROBE_KEY_LOCKS.clear()
 
 
 def _platform_candidates(platform_name: str, docker_image: str | None = None) -> list[SandboxBackend]:
@@ -50,8 +72,14 @@ def _backend_by_name(name: SandboxBackendName, docker_image: str | None = None) 
     return factory() if factory is not None else None
 
 
+def _is_entry_fresh(entry: _ProbeCacheEntry, now: float) -> bool:
+    if entry.result.available:
+        return True
+    return (now - entry.recorded_at) < _FAILURE_PROBE_TTL_SECONDS
+
+
 def _probe_cached(backend: SandboxBackend, *, docker_image: str | None = None, refresh: bool = False) -> SandboxProbeResult:
-    cache_key = (
+    cache_key: _CacheKey = (
         sys.platform,
         backend.name,
         docker_image if backend.name == "docker" else None,
@@ -62,11 +90,26 @@ def _probe_cached(backend: SandboxBackend, *, docker_image: str | None = None, r
         ),
         os.environ.get("PATH") if backend.name in {"linux-bwrap", "linux-namespace", "docker"} else None,
     )
-    if not refresh and cache_key in _PROBE_CACHE:
-        return _PROBE_CACHE[cache_key]
-    result = backend.probe()
-    _PROBE_CACHE[cache_key] = result
-    return result
+    now = time.monotonic()
+    with _PROBE_CACHE_LOCK:
+        if not refresh:
+            cached = _PROBE_CACHE.get(cache_key)
+            if cached is not None and _is_entry_fresh(cached, now):
+                return cached.result
+        key_lock = _PROBE_KEY_LOCKS.setdefault(cache_key, threading.Lock())
+
+    with key_lock:
+        if not refresh:
+            now_locked = time.monotonic()
+            with _PROBE_CACHE_LOCK:
+                cached = _PROBE_CACHE.get(cache_key)
+                if cached is not None and _is_entry_fresh(cached, now_locked):
+                    return cached.result
+        result = backend.probe()
+        recorded_at = time.monotonic()
+        with _PROBE_CACHE_LOCK:
+            _PROBE_CACHE[cache_key] = _ProbeCacheEntry(result=result, recorded_at=recorded_at)
+        return result
 
 
 def resolve_sandbox_backend(
@@ -104,14 +147,13 @@ def resolve_sandbox_backend(
     return None, SandboxProbeResult("auto", False, "bash", summary)
 
 
-def probe_sandbox_status(
+def _build_sandbox_status(
     policy: ShellSandboxPolicy,
+    backend: SandboxBackend | None,
+    probe: SandboxProbeResult,
     *,
     default_shell_kind: str = "bash",
-    refresh: bool = False,
 ) -> SandboxStatus:
-    """Compute the authoritative status payload for CLI, TUI, and Desktop."""
-    backend, probe = resolve_sandbox_backend(policy, refresh=refresh)
     available = backend is not None and probe.available
     error_code: str | None = None
     if not available:
@@ -145,6 +187,41 @@ def probe_sandbox_status(
     )
 
 
+def probe_sandbox_status(
+    policy: ShellSandboxPolicy,
+    *,
+    default_shell_kind: str = "bash",
+    refresh: bool = False,
+) -> SandboxStatus:
+    """Compute the authoritative status payload for CLI, TUI, and Desktop."""
+    backend, probe = resolve_sandbox_backend(policy, refresh=refresh)
+    return _build_sandbox_status(policy, backend, probe, default_shell_kind=default_shell_kind)
+
+
+async def async_resolve_sandbox_backend(
+    policy: ShellSandboxPolicy,
+    *,
+    refresh: bool = False,
+) -> tuple[SandboxBackend | None, SandboxProbeResult]:
+    """Run :func:`resolve_sandbox_backend` in a worker thread without blocking the event loop."""
+    return await asyncio.to_thread(resolve_sandbox_backend, policy, refresh=refresh)
+
+
+async def async_probe_sandbox_status(
+    policy: ShellSandboxPolicy,
+    *,
+    default_shell_kind: str = "bash",
+    refresh: bool = False,
+) -> SandboxStatus:
+    """Run :func:`probe_sandbox_status` in a worker thread without blocking the event loop."""
+    return await asyncio.to_thread(
+        probe_sandbox_status,
+        policy,
+        default_shell_kind=default_shell_kind,
+        refresh=refresh,
+    )
+
+
 async def spawn_sandboxed_shell(
     command: str,
     *,
@@ -156,8 +233,8 @@ async def spawn_sandboxed_shell(
     if not policy.enabled:
         raise SandboxExecutionError("SANDBOX_INVALID_POLICY", "沙箱未启用")
 
-    status = probe_sandbox_status(policy, default_shell_kind=shell_config.shell_kind)
-    backend, probe = resolve_sandbox_backend(policy)
+    backend, probe = await async_resolve_sandbox_backend(policy)
+    status = _build_sandbox_status(policy, backend, probe, default_shell_kind=shell_config.shell_kind)
     if backend is None or not probe.available:
         code = status.error_code or "SANDBOX_UNAVAILABLE"
         reason = probe.reason or "未找到可用的操作系统沙箱后端"

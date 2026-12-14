@@ -441,3 +441,188 @@ def test_desktop_runtime_sandbox_rpc_events_persistence_and_execution_parity(
             await runtime.dispose()
 
     asyncio.run(scenario())
+
+
+def test_desktop_writable_paths_persist_per_workspace_and_revalidate_on_reload(
+    tmp_path: Path,
+) -> None:
+    _require_real_sandbox()
+    ws_a = tmp_path / "workspace_a"
+    ws_a.mkdir()
+    (ws_a / "out").mkdir()
+    (ws_a / "temp_out").mkdir()
+    (ws_a / ".git").mkdir()
+
+    ws_b = tmp_path / "workspace_b"
+    ws_b.mkdir()
+    (ws_b / "out").mkdir()
+
+    async def scenario() -> None:
+        # 1. Configure read_only + writablePaths on Workspace A.
+        rt1 = DesktopRuntime(lambda _evt: None)
+        try:
+            await rt1.dispatch("workspace.open", {"path": str(ws_a), "resume": False})
+            res = await rt1.dispatch(
+                "sandbox.setConfig",
+                {
+                    "enabled": True,
+                    "filesystemMode": "read_only",
+                    "networkMode": "restricted",
+                    "writablePaths": ["out", "temp_out"],
+                },
+            )
+            assert res["sandbox"]["writablePaths"] == ["out", "temp_out"]
+        finally:
+            await rt1.dispose()
+
+        # 2. Opening Workspace B must NOT inherit Workspace A's writablePaths.
+        rt_b = DesktopRuntime(lambda _evt: None)
+        try:
+            opened_b = await rt_b.dispatch("workspace.open", {"path": str(ws_b), "resume": False})
+            assert opened_b["sandbox"]["enabled"] is True
+            assert opened_b["sandbox"]["filesystemMode"] == "read_only"
+            assert opened_b["sandbox"]["writablePaths"] == []
+        finally:
+            await rt_b.dispose()
+
+        # 3. Remove temp_out and inject a sensitive path into persisted settings;
+        #    reopening Workspace A must keep valid "out" and drop missing/unsafe paths.
+        (ws_a / "temp_out").rmdir()
+        mgr = SettingsManager()
+        saved = mgr.load()
+        assert len(saved.sandbox_writable_paths_by_workspace) == 1
+        ws_key = next(iter(saved.sandbox_writable_paths_by_workspace))
+        saved.sandbox_writable_paths_by_workspace[ws_key].append(".git")
+        mgr.save(saved)
+
+        rt2 = DesktopRuntime(lambda _evt: None)
+        try:
+            with pytest.warns(UserWarning):
+                opened_a = await rt2.dispatch("workspace.open", {"path": str(ws_a), "resume": False})
+            assert opened_a["sandbox"]["enabled"] is True
+            assert opened_a["sandbox"]["filesystemMode"] == "read_only"
+            assert opened_a["sandbox"]["writablePaths"] == ["out"]
+
+            # Reopened read-only workspace can still write into the restored "out" dir.
+            await rt2.dispatch("permission.setMode", {"mode": "full_access"})
+            probe = ws_a / "_reopen_probe.py"
+            probe.write_text(
+                'from pathlib import Path\n'
+                'Path("out/reopened.txt").write_text("persisted-ok", encoding="utf-8")\n',
+                encoding="utf-8",
+            )
+            bash_tool = next(t for t in rt2._session.tools if t.name == "bash")
+            exec_res = await bash_tool.execute("call-reopen", {"command": f'"{sys.executable}" "{probe.name}"'})
+            assert exec_res.status == "completed"
+            assert (ws_a / "out" / "reopened.txt").read_text(encoding="utf-8") == "persisted-ok"
+
+            # Clearing writablePaths removes the workspace entry cleanly.
+            cleared = await rt2.dispatch("sandbox.setConfig", {"writablePaths": []})
+            assert cleared["sandbox"]["writablePaths"] == []
+            assert SettingsManager().load().sandbox_writable_paths_by_workspace == {}
+        finally:
+            await rt2.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_desktop_rpc_sandbox_probe_does_not_block_event_loop_and_supports_refresh(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    clear_probe_cache()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    probe_ready = [False]
+
+    class SlowRecoveringBackend(SandboxBackend):
+        name = "docker"
+        shell_kind = "bash"
+
+        def probe(self) -> SandboxProbeResult:
+            time.sleep(0.25)
+            if probe_ready[0]:
+                return SandboxProbeResult(self.name, True, self.shell_kind)
+            return SandboxProbeResult(self.name, False, self.shell_kind, "daemon starting")
+
+        async def spawn(
+            self, command: str, *, workspace: str, policy: ShellSandboxPolicy, shell_config: ShellConfig
+        ) -> SandboxProcess:
+            raise AssertionError("unreachable")
+
+    monkeypatch.setattr(
+        "agent_core.sandbox.manager._platform_candidates",
+        lambda _plat, docker_image=None: [SlowRecoveringBackend()],
+    )
+
+    async def scenario() -> None:
+        rt = DesktopRuntime(lambda _evt: None)
+        try:
+            opened = await rt.dispatch("workspace.open", {"path": str(workspace), "resume": False})
+            assert opened["sandbox"]["available"] is False
+
+            # Force a fresh slow probe while concurrently dispatching runtime.ping.
+            # Because sandbox probing runs in a worker thread, ping completes immediately.
+            clear_probe_cache()
+            start = time.monotonic()
+
+            async def fast_ping() -> float:
+                await asyncio.sleep(0.02)
+                t0 = time.monotonic()
+                await rt.dispatch("runtime.ping", {})
+                return time.monotonic() - t0
+
+            status_task = asyncio.create_task(rt.dispatch("sandbox.status", {"refresh": True}))
+            ping_elapsed = await fast_ping()
+            status_res = await status_task
+            total_elapsed = time.monotonic() - start
+            assert total_elapsed >= 0.20
+            assert ping_elapsed < 0.12
+            assert status_res["sandbox"]["available"] is False
+
+            # Once the environment recovers, explicit refresh immediately reports available=True.
+            probe_ready[0] = True
+            refreshed = await rt.dispatch("sandbox.status", {"refresh": True})
+            assert refreshed["sandbox"]["available"] is True
+            assert refreshed["sandbox"]["backend"] == "docker"
+        finally:
+            await rt.dispose()
+            clear_probe_cache()
+
+    asyncio.run(scenario())
+
+
+def test_tui_settings_single_key_preserves_cli_launch_sandbox_overrides(
+    tmp_path: Path,
+) -> None:
+    _require_real_sandbox()
+    (tmp_path / "out").mkdir()
+
+    async def scenario() -> None:
+        # Simulate CLI flags (--sandbox --sandbox-mode ro --sandbox-writable-path out)
+        # while settings.json on disk still holds default values.
+        cli_policy = ShellSandboxPolicy(
+            enabled=True,
+            filesystem_mode="read_only",
+            network_mode="restricted",
+            writable_paths=("out",),
+            backend="auto",
+        )
+        mode = _make_interactive(tmp_path, sandbox_policy=cli_policy)
+        try:
+            assert await mode._handle_command("/settings sandbox_network_mode allowed")
+            live = mode._session.sandbox_policy
+            assert live.network_mode == "allowed"
+            assert live.enabled is True
+            assert live.filesystem_mode == "read_only"
+            assert live.writable_paths == ("out",)
+
+            # /sandbox refresh also works cleanly.
+            assert await mode._handle_command("/sandbox refresh")
+        finally:
+            await mode._session.aclose()
+
+    asyncio.run(scenario())

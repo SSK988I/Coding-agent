@@ -457,3 +457,78 @@ def test_real_sandbox_timeout_and_abort_terminate_process_tree(tmp_path: Path) -
             await stopper
 
     asyncio.run(exercise_abort())
+
+
+def test_real_docker_sandbox_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit real Docker OCI sandbox isolation check (required when CODING_AGENT_REQUIRE_DOCKER_SANDBOX_TESTS=1)."""
+    clear_probe_cache()
+    docker_policy = ShellSandboxPolicy(
+        enabled=True,
+        backend="docker",
+        filesystem_mode="workspace_write",
+        network_mode="restricted",
+    )
+    status = probe_sandbox_status(docker_policy, refresh=True)
+    if not status.active or status.backend != "docker":
+        if os.environ.get("CODING_AGENT_REQUIRE_DOCKER_SANDBOX_TESTS") == "1":
+            pytest.fail(f"Expected active Docker sandbox in CI, got: {status}")
+        pytest.skip(f"Docker sandbox backend unavailable on this host: {status.reason}")
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-docker-secret-leak")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-docker-openai-leak")
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "hello.txt").write_text("docker-hello", encoding="utf-8")
+    (workspace / "out").mkdir()
+    (workspace / ".git").mkdir()
+    (workspace / ".git" / "config").write_text("DOCKER-GIT-SECRET", encoding="utf-8")
+    (workspace / ".env").write_text("DOCKER-ENV-SECRET", encoding="utf-8")
+
+    # 1. workspace_write: reads hello, writes workspace, blocks .env & .git/config, strips secrets, blocks network.
+    rw_tool = BashTool(cwd=str(workspace), sandbox_policy=docker_policy)
+    rw_cmd = (
+        'printf "HELLO=%s\\n" "$(cat hello.txt)"; '
+        'echo written > created.txt; '
+        'printf "ENV_KEY=%s:%s\\n" "${DEEPSEEK_API_KEY:-}" "${OPENAI_API_KEY:-}"; '
+        '(cat .env >/dev/null 2>&1 && echo "DOTENV=LEAKED" || echo "DOTENV=BLOCKED"); '
+        '(cat .git/config >/dev/null 2>&1 && echo "GIT=LEAKED" || echo "GIT=BLOCKED"); '
+        '(nc -z -w 1 1.1.1.1 80 >/dev/null 2>&1 && echo "NET=CONNECTED" || echo "NET=BLOCKED")'
+    )
+    rw_res = asyncio.run(rw_tool.execute("call-docker-rw", {"command": rw_cmd, "timeout": 30.0}))
+    rw_text = rw_res.content[0].text
+    assert rw_res.status == "completed", rw_text
+    assert rw_res.details["sandbox"]["enforced"] is True
+    assert rw_res.details["sandbox"]["backend"] == "docker"
+    assert "HELLO=docker-hello" in rw_text
+    assert "ENV_KEY=:" in rw_text
+    assert "DOTENV=BLOCKED" in rw_text
+    assert "GIT=BLOCKED" in rw_text
+    assert "NET=BLOCKED" in rw_text
+    assert "DOCKER-ENV-SECRET" not in rw_text
+    assert "DOCKER-GIT-SECRET" not in rw_text
+    assert (workspace / "created.txt").read_text(encoding="utf-8").strip() == "written"
+
+    # 2. read_only + writable_paths=("out",): blocks root write, allows out/ write.
+    ro_policy = ShellSandboxPolicy(
+        enabled=True,
+        backend="docker",
+        filesystem_mode="read_only",
+        network_mode="restricted",
+        writable_paths=("out",),
+    )
+    ro_tool = BashTool(cwd=str(workspace), sandbox_policy=ro_policy)
+    ro_cmd = (
+        '(echo no > root_blocked.txt 2>/dev/null && echo "ROOT=WROTE" || echo "ROOT=BLOCKED"); '
+        'echo ok > out/docker_out.txt && echo "OUT=OK"'
+    )
+    ro_res = asyncio.run(ro_tool.execute("call-docker-ro", {"command": ro_cmd, "timeout": 30.0}))
+    ro_text = ro_res.content[0].text
+    assert ro_res.status == "completed", ro_text
+    assert "ROOT=BLOCKED" in ro_text
+    assert "OUT=OK" in ro_text
+    assert not (workspace / "root_blocked.txt").exists()
+    assert (workspace / "out" / "docker_out.txt").read_text(encoding="utf-8").strip() == "ok"

@@ -61,7 +61,12 @@ from agent_core import (
     WriteTool,
 )
 from agent_core.prompts import build_system_prompt
-from agent_core.sandbox import SandboxStatus, ShellSandboxPolicy, probe_sandbox_status
+from agent_core.sandbox import (
+    SandboxStatus,
+    ShellSandboxPolicy,
+    async_probe_sandbox_status,
+    probe_sandbox_status,
+)
 from agent_core.tools.edit import uses_builtin_edit_execution
 from agent_core.types import AgentContext, AgentToolResult
 from agent_core.session.edit_calls import branch_edits
@@ -514,35 +519,54 @@ class AgentSession:
     def sandbox_policy(self) -> ShellSandboxPolicy:
         return self._sandbox_policy
 
-    def sandbox_status(self, *, refresh: bool = False) -> SandboxStatus:
-        """Return authoritative OS shell sandbox status for this session."""
-        default_kind = (
+    def _sandbox_default_shell_kind(self) -> str:
+        return (
             self._bash_tool.shell_config.shell_kind
             if isinstance(self._bash_tool, BashTool)
             else "bash"
         )
+
+    def sandbox_status(self, *, refresh: bool = False) -> SandboxStatus:
+        """Return authoritative OS shell sandbox status for this session."""
         return probe_sandbox_status(
             self._sandbox_policy,
-            default_shell_kind=default_kind,
+            default_shell_kind=self._sandbox_default_shell_kind(),
             refresh=refresh,
         )
 
-    def set_sandbox_policy(self, policy: ShellSandboxPolicy, *, persist: bool = True) -> SandboxStatus:
-        """Update the active OS shell sandbox policy when the session is idle."""
+    async def async_sandbox_status(self, *, refresh: bool = False) -> SandboxStatus:
+        """Return authoritative OS shell sandbox status without blocking the event loop."""
+        return await async_probe_sandbox_status(
+            self._sandbox_policy,
+            default_shell_kind=self._sandbox_default_shell_kind(),
+            refresh=refresh,
+        )
+
+    def _apply_sandbox_policy(self, policy: ShellSandboxPolicy, *, persist: bool = True) -> None:
         if self._is_processing or self.state.is_streaming or self.is_compacting or self._active_plan_run_id is not None:
             raise PlanModeError("RUN_IN_PROGRESS", "请先停止当前任务或压缩，再调整 Shell 沙箱设置")
         if self.subagents.has_active:
             raise PlanModeError("SUBAGENT_RUNNING", "请先停止子代理，再调整 Shell 沙箱设置")
         if persist:
-            from coding_agent.core.settings import SettingsManager
+            from coding_agent.core.settings import SettingsManager, normalize_workspace_key
             manager = self._config.settings_manager or SettingsManager()
+            current_settings = manager.load()
+            ws_key = normalize_workspace_key(self._config.cwd)
+            by_workspace = {
+                stored_key: list(paths)
+                for stored_key, paths in current_settings.sandbox_writable_paths_by_workspace.items()
+                if normalize_workspace_key(stored_key) != ws_key
+            }
+            if policy.writable_paths:
+                by_workspace[ws_key] = list(policy.writable_paths)
             settings = replace(
-                manager.load(),
+                current_settings,
                 sandbox_enabled=policy.enabled,
                 sandbox_filesystem_mode=policy.filesystem_mode,
                 sandbox_network_mode=policy.network_mode,
                 sandbox_backend=policy.backend,
                 sandbox_docker_image=policy.docker_image,
+                sandbox_writable_paths_by_workspace=by_workspace,
             )
             manager.save(settings)
         self._sandbox_policy = policy
@@ -552,7 +576,30 @@ class AgentSession:
         self._system_prompt = self._build_effective_system_prompt()
         if hasattr(self, "_agent"):
             self._agent.state.system_prompt = self._system_prompt
-        status = self.sandbox_status()
+
+    def set_sandbox_policy(
+        self,
+        policy: ShellSandboxPolicy,
+        *,
+        persist: bool = True,
+        refresh: bool = False,
+    ) -> SandboxStatus:
+        """Update the active OS shell sandbox policy when the session is idle."""
+        self._apply_sandbox_policy(policy, persist=persist)
+        status = self.sandbox_status(refresh=refresh)
+        self._emit_event({"type": "sandbox_changed", "sandbox": status.to_payload()})
+        return status
+
+    async def async_set_sandbox_policy(
+        self,
+        policy: ShellSandboxPolicy,
+        *,
+        persist: bool = True,
+        refresh: bool = False,
+    ) -> SandboxStatus:
+        """Update sandbox policy and probe backend availability without blocking the event loop."""
+        self._apply_sandbox_policy(policy, persist=persist)
+        status = await self.async_sandbox_status(refresh=refresh)
         self._emit_event({"type": "sandbox_changed", "sandbox": status.to_payload()})
         return status
 

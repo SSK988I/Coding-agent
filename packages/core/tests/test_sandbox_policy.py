@@ -419,3 +419,72 @@ def test_fail_closed_on_backend_init_failure(
     assert exc_info.value.details["code"] == "SANDBOX_INIT_FAILED"
     assert exc_info.value.details["sandbox"]["enforced"] is False
     clear_probe_cache()
+
+
+def test_failed_probe_cache_expires_after_ttl_and_supports_explicit_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_core.sandbox import manager as sbx_manager
+
+    clear_probe_cache()
+    clock = [100.0]
+    probe_calls = 0
+    available = [False]
+
+    class RecoveringBackend(SandboxBackend):
+        name = "docker"
+        shell_kind = "bash"
+
+        def probe(self) -> SandboxProbeResult:
+            nonlocal probe_calls
+            probe_calls += 1
+            if available[0]:
+                return SandboxProbeResult(self.name, True, self.shell_kind)
+            return SandboxProbeResult(self.name, False, self.shell_kind, "docker daemon stopped")
+
+        async def spawn(
+            self, command: str, *, workspace: str, policy: ShellSandboxPolicy, shell_config: ShellConfig
+        ) -> SandboxProcess:
+            raise AssertionError("unreachable")
+
+    monkeypatch.setattr(sbx_manager.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        sbx_manager,
+        "_backend_by_name",
+        lambda name, docker_image=None: RecoveringBackend() if name == "docker" else None,
+    )
+
+    policy = ShellSandboxPolicy(enabled=True, backend="docker")
+    try:
+        # 1. First failed probe is cached while within TTL.
+        first = probe_sandbox_status(policy)
+        assert first.available is False
+        assert probe_calls == 1
+
+        clock[0] += sbx_manager._FAILURE_PROBE_TTL_SECONDS / 2
+        available[0] = True
+        within_ttl = probe_sandbox_status(policy)
+        assert within_ttl.available is False
+        assert probe_calls == 1
+
+        # 2. Once TTL expires, the backend is re-probed and automatically recovers.
+        clock[0] += sbx_manager._FAILURE_PROBE_TTL_SECONDS + 1.0
+        recovered = probe_sandbox_status(policy)
+        assert recovered.available is True
+        assert recovered.active is True
+        assert recovered.backend == "docker"
+        assert probe_calls == 2
+
+        # 3. Explicit refresh bypasses a fresh failure cache immediately.
+        clear_probe_cache()
+        available[0] = False
+        failed_again = probe_sandbox_status(policy)
+        assert failed_again.available is False
+        assert probe_calls == 3
+
+        available[0] = True
+        refreshed = probe_sandbox_status(policy, refresh=True)
+        assert refreshed.available is True
+        assert probe_calls == 4
+    finally:
+        clear_probe_cache()
