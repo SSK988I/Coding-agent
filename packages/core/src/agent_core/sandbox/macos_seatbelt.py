@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -32,15 +31,32 @@ _SYSTEM_READ_PREFIXES = (
     "/etc",
     "/private/var/db",
     "/private/var/run",
+    "/private/var/select",
     "/dev",
     "/opt/homebrew",
+    "/opt/local",
     "/Applications/Xcode.app",
 )
+_ROOT_TRAVERSAL_LITERALS = (
+    "/",
+    "/var",
+    "/etc",
+    "/tmp",
+    "/private",
+    "/private/var",
+    "/private/tmp",
+)
+_ERE_META = frozenset(".^$*+?()[]{}|\\")
 
 
 def _sbpl_quote(value: str) -> str:
     escaped = value.replace("\\", "\\\\").replace('"', '\\"')
     return f'"{escaped}"'
+
+
+def _ere_escape(value: str) -> str:
+    """Escape only POSIX ERE metacharacters (avoiding Python re.escape's ``\\-``)."""
+    return "".join(f"\\{ch}" if ch in _ERE_META else ch for ch in value)
 
 
 def build_seatbelt_profile(
@@ -68,8 +84,17 @@ def build_seatbelt_profile(
         "(allow sysctl-read)",
         "(allow mach-lookup)",
         "(allow ipc-posix-shm*)",
+        "(allow ipc-posix-sem)",
+        "(allow ipc-sysv-sem)",
+        "(allow pseudo-tty)",
         "(allow file-read-metadata)",
+        "(allow file-map-executable)",
+        '(allow file-ioctl (subpath "/dev"))',
     ]
+
+    # Root symlink/directory traversal literals (never subpaths of /var or /tmp).
+    root_literals = " ".join(f"(literal {_sbpl_quote(p)})" for p in _ROOT_TRAVERSAL_LITERALS)
+    lines.append(f"(allow file-read* {root_literals})")
 
     # Read-only OS & runtime directories.
     read_subpaths = [p for p in _SYSTEM_READ_PREFIXES if os.path.exists(p)]
@@ -98,7 +123,7 @@ def build_seatbelt_profile(
     # macOS APFS is commonly case-insensitive, so use POSIX ERE character classes.
     protected_roots = [workspace, *writable_paths]
     for root in dict.fromkeys(protected_roots):
-        base = re.escape(root.rstrip("/"))
+        base = _ere_escape(root.rstrip("/"))
         pattern = (
             f"^{base}(/.*)?/(\\.[gG][iI][tT]|\\.[sS][sS][hH]|\\.[aA][wW][sS]"
             "|\\.[gG][nN][uU][pP][gG]|\\.[eE][nN][vV][^/]*)(/.*)?$"
@@ -109,6 +134,7 @@ def build_seatbelt_profile(
     # Network boundary.
     if policy.network_mode == "allowed":
         lines.append("(allow network*)")
+        lines.append("(allow system-socket)")
     else:
         lines.append("(deny network*)")
 
